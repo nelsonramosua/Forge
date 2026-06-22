@@ -42,7 +42,7 @@ jobs:
             build-mode: manual   # C requires manual build for the tracer to capture compilation
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Set up Go
         if: matrix.language == 'go'
