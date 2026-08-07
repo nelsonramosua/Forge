@@ -512,6 +512,9 @@ Contributions are welcome. Forge has automated checks for the Go control plane, 
 - [Pull requests](https://github.com/nelsonramosua/Forge/pulls)
 
 For detailed guidelines, see [CONTRIBUTING.md](.github/CONTRIBUTING.md).
+
+For the GitHub Actions secrets and variables required by deploy and drift-check
+workflows, see [docs/github-actions-setup.md](docs/github-actions-setup.md).
 For exploitable vulnerabilities, use [private vulnerability reporting](https://github.com/nelsonramosua/Forge/security/advisories/new) instead of opening a public issue.
 
 ## License
