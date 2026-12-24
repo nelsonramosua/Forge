@@ -16,7 +16,7 @@ Think of it as a stripped-down Render or Fly.io that you own entirely: one serve
    - Starts the application process.
    - Runs health checks to confirm it is live.
    - Updates the reverse proxy so traffic reaches it at `your-app.yourdomain.com`.
-4. Logs stream in real time. If the health checks fail, Forge marks the deployment failed, stops what is left of it and tries again up to three times. The previous version keeps serving until the new one is healthy.
+4. Logs stream in real time. If the health checks fail, Forge marks the deployment failed, stops what is left of it and tries again up to three times. An app that has run for 10 minutes gets its retries back. The previous version keeps serving until the new one is healthy.
 
 Forge also exposes a public status page at `/`, a public aggregate status endpoint at `/api/v1/status`, and a reserved `admin` subdomain for the bundled admin console example in `examples/forge-admin`.
 
@@ -414,7 +414,7 @@ App secrets stay encrypted in the database. The control plane decrypts them when
 
 ### Apps and repositories
 
-`forge.yaml` is limited to 32 build commands of 4096 bytes each, 64 `env` names, health intervals and timeouts between 10 ms and 1 minute, and 10 minutes of health checks in total. A secret can have 32 KiB, and all secrets of an app 64 KiB together.
+`forge.yaml` is limited to 32 build commands of 4096 bytes each, 64 `env` names, health intervals between 10 ms and 1 minute, health timeouts between 10 ms and 10 seconds, and 10 minutes of health checks in total. A secret can have 32 KiB, and all secrets of an app 64 KiB together.
 
 An app name becomes its subdomain, so it must be a DNS label: lowercase letters, digits and hyphens, 63 at most. It belongs to the first repository that deploys it or for which a secret is stored; other repositories get `409`. To store secrets before the first deployment, name the repository:
 

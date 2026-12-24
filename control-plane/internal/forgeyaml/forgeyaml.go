@@ -17,6 +17,8 @@ const (
 	MaxEnv           = 64
 	maxHealthPath    = 255
 	maxHealthTime    = 10 * time.Minute
+	// MaxHealthTimeout is short enough for the control plane to repeat the same check while the app runs.
+	MaxHealthTimeout = 10 * time.Second
 	minMemory        = 1 << 20
 	maxMemory        = 1 << 40
 )
@@ -137,6 +139,9 @@ func validate(cfg Config) (Config, error) {
 	timeout, err := healthDuration("health.timeout", cfg.Health.Timeout)
 	if err != nil {
 		return Config{}, err
+	}
+	if timeout > MaxHealthTimeout {
+		return Config{}, fmt.Errorf("health.timeout must not be longer than %s", MaxHealthTimeout)
 	}
 	if cfg.Health.Retries <= 0 || cfg.Health.Retries > 1000 {
 		return Config{}, fmt.Errorf("health.retries must be between 1 and 1000")

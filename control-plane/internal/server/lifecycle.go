@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"forge/control-plane/internal/config"
@@ -21,12 +22,15 @@ import (
 const (
 	reconcileInterval = 30 * time.Second
 	// Used instead while an app fails its probes or the routes could not be updated.
-	recheckInterval    = 5 * time.Second
-	maxFailedProbes    = 3
-	stopRetryInterval  = 30 * time.Second
-	maxRetryAttempts   = 3
-	portProbeTimeout   = 200 * time.Millisecond
-	taskEventRetention = 30 * 24 * time.Hour
+	recheckInterval   = 5 * time.Second
+	maxFailedProbes   = 3
+	stopRetryInterval = 30 * time.Second
+	maxRetryAttempts  = 3
+	// An app that runs this long gets its retries back.
+	stableAfter         = 10 * time.Minute
+	maxConcurrentProbes = 16
+	portProbeTimeout    = 200 * time.Millisecond
+	taskEventRetention  = 30 * 24 * time.Hour
 )
 
 // schedulerLoop is Forge's small control loop: retry due work, assign new work, end abandoned work, compare the state with reality and prune old logs.
@@ -160,15 +164,18 @@ func (s *Server) reconcileRunningDeployments(ctx context.Context) error {
 	}
 	var changed []store.Deployment
 	seen := make(map[int64]bool, len(deployments))
-	for _, deployment := range deployments {
+	for i, probe := range s.probeAll(ctx, deployments) {
+		deployment, result := deployments[i], probe.result
 		seen[deployment.ID] = true
-		result, err := s.probeDeployment(ctx, deployment)
-		if err != nil {
-			return err
+		if probe.err != nil {
+			return probe.err
 		}
 		if result.healthy {
 			s.countProbe(deployment.ID, true)
 			if err := s.store.SetDeploymentHealthObservation(ctx, deployment.ID, "healthy", ""); err != nil {
+				return err
+			}
+			if err := s.store.ForgetFailures(ctx, deployment.ID, time.Now().Add(-stableAfter)); err != nil {
 				return err
 			}
 			continue
@@ -201,6 +208,27 @@ func (s *Server) reconcileRunningDeployments(ctx context.Context) error {
 	return s.syncRoutes(ctx)
 }
 
+type probe struct {
+	result probeResult
+	err    error
+}
+
+// probeAll probes many apps at once, so that slow ones do not add up and hold up the control loop.
+func (s *Server) probeAll(ctx context.Context, deployments []store.Deployment) []probe {
+	probes := make([]probe, len(deployments))
+	slots := make(chan struct{}, maxConcurrentProbes)
+	var wait sync.WaitGroup
+	for i := range deployments {
+		slots <- struct{}{}
+		wait.Go(func() {
+			defer func() { <-slots }()
+			probes[i].result, probes[i].err = s.probeDeployment(ctx, deployments[i])
+		})
+	}
+	wait.Wait()
+	return probes
+}
+
 // probeResult is unknown if nothing can be said about the app, for example because its agent is offline while the app may still be serving. That never fails a deployment.
 type probeResult struct {
 	healthy bool
@@ -208,7 +236,7 @@ type probeResult struct {
 	reason  string
 }
 
-// probeDeployment sends one short request. The control loop repeats it, so a single slow app cannot hold up the others for long.
+// probeDeployment sends one request with the timeout of the manifest, which is what the agent allowed when the app started.
 func (s *Server) probeDeployment(ctx context.Context, deployment store.Deployment) (probeResult, error) {
 	agent, ok, err := s.enrolledAgent(ctx, deployment.AssignedAgentID)
 	if err != nil {
@@ -227,7 +255,7 @@ func (s *Server) probeDeployment(ctx context.Context, deployment store.Deploymen
 	if err := json.Unmarshal([]byte(deployment.ConfigJSON), &appConfig); err != nil {
 		return probeResult{reason: "invalid deployment config"}, nil
 	}
-	timeout := min(max(time.Duration(durationMillis(appConfig.Health.Timeout))*time.Millisecond, 100*time.Millisecond), 2*time.Second)
+	timeout := min(max(time.Duration(durationMillis(appConfig.Health.Timeout))*time.Millisecond, 100*time.Millisecond), forgeyaml.MaxHealthTimeout)
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, "http://"+net.JoinHostPort(agent.Address, strconv.Itoa(deployment.TargetPort))+appConfig.Health.Path, nil)
@@ -261,15 +289,15 @@ func (s *Server) sweepStaleWork(ctx context.Context, now time.Time) error {
 		}
 		s.announce(ctx, changed)
 	}
-	busy, err := s.store.ActiveTaskCountsByAgent(ctx)
+	busy, err := s.store.AgentsWithWork(ctx)
 	if err != nil {
 		return err
 	}
-	for agentID := range busy {
+	for _, agentID := range busy {
 		if _, ok := s.cfg.AgentByID(agentID); ok {
 			continue
 		}
-		log.Printf("agent %s is no longer enrolled; ending its %d tasks", agentID, busy[agentID])
+		log.Printf("agent %s is no longer enrolled; ending its work", agentID)
 		changed, err := s.store.ForgetAgent(ctx, agentID)
 		if err != nil {
 			return err
@@ -342,15 +370,11 @@ func (s *Server) schedulePending(ctx context.Context) error {
 }
 
 func (s *Server) retryDueFailedDeployments(ctx context.Context, now time.Time) error {
-	// Only the newest deployment of an app is retried, so an old failure cannot replace a newer push.
-	latest, err := s.store.LatestDeploymentPerApp(ctx)
+	failed, err := s.store.FailedCurrentDeployments(ctx)
 	if err != nil {
 		return err
 	}
-	for _, deployment := range latest {
-		if deployment.Status != "failed" {
-			continue
-		}
+	for _, deployment := range failed {
 		state, ok, err := s.store.DeploymentRetryStateByDeploymentID(ctx, deployment.ID)
 		if err != nil {
 			return err

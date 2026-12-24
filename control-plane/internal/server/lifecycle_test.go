@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -531,4 +533,121 @@ func TestMetricsShowFailuresAndHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect("while unhealthy", `forge_apps{state="unhealthy"} 1`, "forge_last_backup_timestamp_seconds 1234")
+}
+
+// crash fails a running app as three failed probes would.
+func (w *worker) crash(id int64) {
+	w.t.Helper()
+	if _, err := w.st.FailDeployment(context.Background(), id, "running", "crashed", true); err != nil {
+		w.t.Fatal(err)
+	}
+	w.status(id, "failed")
+	w.do("stop", id, "succeeded")
+}
+
+func TestLiveVersionIsRestartedWhenNewerOnesFail(t *testing.T) {
+	t.Parallel()
+	for _, end := range []string{"failed", "cancelled", "still building"} {
+		t.Run(end, func(t *testing.T) {
+			t.Parallel()
+			w := newWorker(t, "")
+			live := w.deploy()
+			newer := w.push()
+			build := w.expect("build", newer)
+			if end == "cancelled" {
+				w.cancel(newer)
+			}
+			if end != "still building" {
+				w.complete(build, "failed")
+				w.do("stop", newer, "succeeded")
+			}
+			w.crash(live)
+			w.later(time.Hour)
+			d, _, _ := w.st.GetDeployment(context.Background(), live)
+			if d.Status != "building" {
+				t.Fatalf("the live version is %q", d.Status)
+			}
+		})
+	}
+	t.Run("not once a newer one has served", func(t *testing.T) {
+		t.Parallel()
+		w := newWorker(t, "")
+		old := w.deploy()
+		w.crash(old)
+		w.deploy()
+		w.later(time.Hour)
+		w.status(old, "failed")
+		w.idle()
+	})
+}
+
+func TestAppThatKeepsCrashingIsGivenUp(t *testing.T) {
+	t.Parallel()
+	w := newWorker(t, "")
+	id := w.deploy()
+	for range maxRetryAttempts {
+		w.crash(id)
+		w.later(time.Hour)
+		w.do("build", id, "succeeded")
+		w.do("run", id, "succeeded")
+	}
+	// Too early to call it stable.
+	if err := w.st.ForgetFailures(context.Background(), id, time.Now().Add(-stableAfter)); err != nil {
+		t.Fatal(err)
+	}
+	w.crash(id)
+	w.later(24 * time.Hour)
+	w.status(id, "failed")
+	w.idle()
+
+	stable := newWorker(t, "")
+	id = stable.deploy()
+	stable.crash(id)
+	stable.later(time.Hour)
+	stable.do("build", id, "succeeded")
+	stable.do("run", id, "succeeded")
+	if err := stable.st.ForgetFailures(context.Background(), id, time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := stable.st.DeploymentRetryStateByDeploymentID(context.Background(), id); ok || err != nil {
+		t.Fatalf("failures are still counted, error %v", err)
+	}
+}
+
+func TestAppsOfARemovedWorkerMoveToAnother(t *testing.T) {
+	t.Parallel()
+	w := newWorker(t, "")
+	id := w.deploy()
+	w.srv.cfg.Agents = w.srv.cfg.Agents[1:]
+	w.id, w.token = "worker-2", "other-agent-token"
+	w.register()
+	w.later(0)
+	w.status(id, "failed")
+	w.later(time.Hour)
+	w.do("build", id, "succeeded")
+	w.do("run", id, "succeeded")
+	w.status(id, "running")
+}
+
+func TestProbesUseTheTimeoutOfTheManifestAndDoNotAddUp(t *testing.T) {
+	t.Parallel()
+	w := newWorker(t, "")
+	app := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, _ *http.Request) { time.Sleep(2500 * time.Millisecond) }))
+	defer app.Close()
+	host, port, _ := net.SplitHostPort(app.Listener.Addr().String())
+	w.srv.cfg.Agents[0].Address = host
+	target, _ := strconv.Atoi(port)
+	deployments := make([]store.Deployment, 4)
+	for i := range deployments {
+		deployments[i] = store.Deployment{ID: int64(i + 1), AssignedAgentID: "worker-1", TargetPort: target, ConfigJSON: `{"health":{"path":"/","timeout":"5s"}}`}
+	}
+	started := time.Now()
+	for _, probe := range w.srv.probeAll(context.Background(), deployments) {
+		if !probe.result.healthy || probe.err != nil {
+			t.Fatalf("%+v", probe)
+		}
+	}
+	if elapsed := time.Since(started); elapsed > 7*time.Second {
+		t.Fatalf("four probes took %s", elapsed)
+	}
 }

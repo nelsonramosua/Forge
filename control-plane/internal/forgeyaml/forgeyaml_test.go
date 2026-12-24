@@ -121,7 +121,7 @@ func TestLimitsMatchTheWorker(t *testing.T) {
 			Build:     BuildConfig{Commands: []string{"true"}},
 			Run:       RunConfig{Command: "true", Port: 8000},
 			Resources: ResourceConfig{Memory: "1M", CPU: 0.01},
-			Health:    HealthConfig{Path: "/", Interval: "10ms", Timeout: "1m", Retries: 9},
+			Health:    HealthConfig{Path: "/", Interval: "50s", Timeout: "10s", Retries: 10},
 			Env:       []string{"_KEY1"},
 		}
 	}
@@ -150,8 +150,8 @@ func TestLimitsMatchTheWorker(t *testing.T) {
 		"long path":       func(c *Config) { c.Health.Path = "/" + strings.Repeat("a", 255) },
 		"interval":        func(c *Config) { c.Health.Interval = "-1s" },
 		"zero timeout":    func(c *Config) { c.Health.Timeout = "0s" },
-		"long timeout":    func(c *Config) { c.Health.Timeout = "61s" },
-		"total time":      func(c *Config) { c.Health.Retries = 10 },
+		"long timeout":    func(c *Config) { c.Health.Timeout = "11s" },
+		"total time":      func(c *Config) { c.Health.Retries = 11 },
 		"cpu":             func(c *Config) { c.Resources.CPU = 0.001 },
 		"cpu nan":         func(c *Config) { c.Resources.CPU = math.NaN() },
 		"memory nan":      func(c *Config) { c.Resources.Memory = "nan" },

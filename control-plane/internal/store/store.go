@@ -490,13 +490,14 @@ func (s *Store) AppHealth(ctx context.Context) (map[string]int64, error) {
 			counts["healthy"]++
 		}
 	}
-	latest, err := s.LatestDeploymentPerApp(ctx)
+	failed, err := s.FailedCurrentDeployments(ctx)
 	if err != nil {
 		return nil, err
 	}
-	for _, d := range latest {
-		if d.Status == "failed" && !runs[d.AppName] {
+	for _, d := range failed {
+		if !runs[d.AppName] {
 			counts["down"]++
+			runs[d.AppName] = true // Count an app with two failed deployments once.
 		}
 	}
 	return counts, nil

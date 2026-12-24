@@ -62,7 +62,8 @@ func (s *Store) CreateDeploymentForRepo(ctx context.Context, repo string, delive
 				return ErrAlreadyDelivered
 			}
 		}
-		unfinished, err := t.deployments(`SELECT * FROM deployments WHERE app_name=? AND status IN ('pending', 'building', 'deploying');`, d.AppName)
+		// One that has served and is being started again goes on, in case the new version does not work.
+		unfinished, err := t.deployments(`SELECT * FROM deployments d WHERE app_name=? AND status IN ('pending', 'building', 'deploying') AND NOT `+wasLive+`;`, d.AppName)
 		if err != nil {
 			return err
 		}

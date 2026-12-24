@@ -35,6 +35,6 @@ A push that creates no deployment: open the delivery in the GitHub webhook setti
 - Keep health checks cheap and deterministic.
 - Prefer explicit runtime versions in `forge.yaml`.
 - Set memory and CPU limits high enough for build spikes, not only steady-state runtime.
-- A live app fails after three failed probes in a row and is started again. After three retries that do not get it live it stays failed. `409` on a retry means that the old process has not been stopped yet; check that its worker is online.
+- A live app fails after three failed probes in a row and is started again. After three retries without 10 minutes of stable running in between it stays failed. If a newer deployment never went live, the last version that did is the one that is started again. `409` on a retry means that the old process has not been stopped yet; check that its worker is online.
 - A deployment that stays `stopping` waits for its worker. If the worker is gone for good, remove it from the agent registry and restart the control plane.
 - If `forge_routes_in_sync` is `0`, look for `route sync` in the control plane log. Apps keep running, and the routes are repaired as soon as Caddy answers.

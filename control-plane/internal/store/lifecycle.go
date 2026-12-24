@@ -21,6 +21,11 @@ const (
 	stopPayload    = `{"action":"stop"}`
 	isStop         = `COALESCE(json_extract(payload_json, '$.action'), '')='stop'`
 	isActive       = `status IN ('pending', 'in_progress')`
+	// wasLive tells whether a deployment d has ever served.
+	wasLive = `EXISTS (SELECT 1 FROM tasks WHERE deployment_id=d.id AND type='run' AND status='succeeded' AND NOT ` + isStop + `)`
+	// isCurrent selects the deployments d that matter for an app: the newest one, and the last one that has served, which keeps the app up while newer ones fail.
+	isCurrent = `(NOT EXISTS (SELECT 1 FROM deployments n WHERE n.app_name=d.app_name AND n.id>d.id)
+  OR (` + wasLive + ` AND NOT EXISTS (SELECT 1 FROM deployments n JOIN tasks ON deployment_id=n.id WHERE n.app_name=d.app_name AND n.id>d.id AND tasks.type='run' AND tasks.status='succeeded' AND NOT ` + isStop + `)))`
 )
 
 var (
@@ -296,10 +301,7 @@ func (s *Store) FinishTask(ctx context.Context, taskID int64, outcome Outcome) (
 			if err := t.setStatus(&d, "running"); err != nil {
 				return err
 			}
-			if err := t.exec(`DELETE FROM deployment_retry_state WHERE deployment_id=?;`, d.ID); err != nil {
-				return err
-			}
-			return t.setHealth(d.ID, "healthy", "")
+			return t.setHealth(d.ID, "healthy", "") // ForgetFailures resets the retries once the app has proved stable.
 		}
 	})
 }
@@ -367,9 +369,9 @@ func (s *Store) retry(ctx context.Context, id int64, forget bool) ([]Deployment,
 		if d.AgentState == AgentStateStarted {
 			return ErrStopPending
 		}
-		if newer, err := t.exists(`SELECT 1 FROM deployments WHERE app_name=? AND id>?`, d.AppName, id); err != nil {
+		if current, err := t.exists(`SELECT 1 FROM deployments d WHERE id=? AND `+isCurrent, id); err != nil {
 			return err
-		} else if newer {
+		} else if !current {
 			return ErrNotNewest
 		}
 		d.AssignedAgentID, d.AgentState, d.TargetPort = "", "", 0
@@ -384,6 +386,40 @@ func (s *Store) retry(ctx context.Context, id int64, forget bool) ([]Deployment,
 		}
 		return t.exec(`DELETE FROM deployment_retry_state WHERE deployment_id=?;`, id)
 	})
+}
+
+// FailedCurrentDeployments returns the failed deployments that may be retried. An older one than these cannot replace a newer version.
+func (s *Store) FailedCurrentDeployments(ctx context.Context) ([]Deployment, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT * FROM deployments d WHERE status='failed' AND `+isCurrent+` ORDER BY id;`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	return scanDeployments(rows)
+}
+
+// ForgetFailures resets the retries of a deployment that has been running since the cutoff. Resetting them at the start would restart an app that keeps crashing for ever.
+func (s *Store) ForgetFailures(ctx context.Context, id int64, cutoff time.Time) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM deployment_retry_state WHERE deployment_id IN (SELECT id FROM deployments WHERE id=? AND status='running' AND updated_at<?);`, id, timestamp(cutoff))
+	return err
+}
+
+// AgentsWithWork returns the agents that have open tasks or may hold something of a deployment.
+func (s *Store) AgentsWithWork(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT agent_id FROM tasks WHERE `+isActive+` UNION SELECT assigned_agent_id FROM deployments WHERE assigned_agent_id!='' AND (status='running' OR agent_state!='');`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var agents []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		agents = append(agents, id)
+	}
+	return agents, rows.Err()
 }
 
 // RecoverAgentTasks ends the tasks that an agent had started and no longer works on, because it restarted or never received them.
@@ -417,7 +453,7 @@ func (s *Store) abortTasks(ctx context.Context, reason string, condition string,
 	})
 }
 
-// ForgetAgent ends all work of an agent that the operator removed. Nobody can confirm its stops any more, so they count as done.
+// ForgetAgent ends all work and all apps of an agent that the operator removed. Nobody can confirm its stops any more, so they count as done.
 func (s *Store) ForgetAgent(ctx context.Context, agentID string) ([]Deployment, error) {
 	return s.transition(ctx, func(t *transition) error {
 		tasks, err := t.tasks(`SELECT * FROM tasks WHERE agent_id=? AND `+isActive+` AND NOT `+isStop+` ORDER BY id;`, agentID)
@@ -426,6 +462,15 @@ func (s *Store) ForgetAgent(ctx context.Context, agentID string) ([]Deployment, 
 		}
 		for _, task := range tasks {
 			if err := t.abort(task, "the agent was removed"); err != nil {
+				return err
+			}
+		}
+		running, err := t.deployments(`SELECT * FROM deployments WHERE assigned_agent_id=? AND status='running';`, agentID)
+		if err != nil {
+			return err
+		}
+		for i := range running {
+			if err := t.fail(&running[i], "the agent was removed", true); err != nil {
 				return err
 			}
 		}
