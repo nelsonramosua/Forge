@@ -12,7 +12,7 @@ build: build-control-plane build-worker
 
 build-control-plane: bin/forge-control-plane
 
-build-worker: bin/forge-exporter bin/forge-agent bin/forge-build-runner bin/forge-launcher
+build-worker: bin/forge-exporter bin/forge-agent bin/forge-launcher
 
 bin:
 	mkdir -p bin
@@ -28,10 +28,6 @@ bin/forge-exporter: go.mod cmd/forge-exporter/main.go
 bin/forge-agent: agent/src/forge_agent.c agent/src/json_parser.c agent/src/json_parser.h
 	mkdir -p bin
 	$(CC) $(CFLAGS) -pthread -o $@ $< agent/src/json_parser.c
-
-bin/forge-build-runner: build-runner/src/forge_build_runner.c
-	mkdir -p bin
-	$(CC) $(CFLAGS) -o $@ $<
 
 bin/forge-launcher: launcher/Cargo.toml launcher/Cargo.lock $(wildcard launcher/src/*.rs)
 	mkdir -p bin
@@ -55,7 +51,6 @@ install-worker: build-worker
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 0755 bin/forge-exporter $(DESTDIR)$(PREFIX)/bin/forge-exporter
 	install -m 0755 bin/forge-agent $(DESTDIR)$(PREFIX)/bin/forge-agent
-	install -m 0755 bin/forge-build-runner $(DESTDIR)$(PREFIX)/bin/forge-build-runner
 	install -m 0755 bin/forge-launcher $(DESTDIR)$(PREFIX)/bin/forge-launcher
 
 clean:

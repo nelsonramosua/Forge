@@ -7,7 +7,6 @@ Wants=network-online.target forge-launcher.service
 User=forge
 Group=forge
 Environment=FORGE_CONTROL_PLANE_URL={{ forge_control_plane_url }}
-Environment=FORGE_RUNNER_PATH=/usr/local/bin/forge-build-runner
 Environment=FORGE_METRICS_SOCKET=/run/forge-agent/metrics.sock
 Environment=FORGE_AGENT_APP_ROOT=/var/lib/forge-apps
 EnvironmentFile=-/etc/forge/agent.env

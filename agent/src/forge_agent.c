@@ -2,9 +2,8 @@
 
 /*
  * forge-agent runs on worker hosts. It polls the control plane for tasks,
- * checks out allowed repositories, invokes forge-build-runner for isolated
- * builds, asks forge-launcher to run apps, health-checks them, and exposes
- * worker metrics.
+ * checks out allowed repositories, asks forge-launcher to build and run them,
+ * health-checks apps, and exposes worker metrics.
  */
 
 #include <arpa/inet.h>
@@ -34,7 +33,6 @@
 
 #define MAX_COMMANDS 32
 #define MAX_ENV 64
-#define MAX_CHILD_ENV 16
 #define READ_CHUNK 4096
 #define LAUNCHER_MAX_MESSAGE (128 * 1024)
 #define CHILD_PATH "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -43,13 +41,13 @@ struct agent_config {
     char control_url[256];
     char agent_id[128];
     char token[256];
-    char runner_path[256];
     char metrics_socket[256];
     char app_root[512];
     char launcher_socket[108];
     char advertised_address[128];
     int poll_sleep_seconds;
     int build_timeout_seconds;
+    int git_timeout_seconds;
 };
 
 struct http_response {
@@ -103,17 +101,14 @@ struct metrics_state {
     time_t last_heartbeat;
 };
 
-enum capture_program {
-    CAPTURE_GIT,
-    CAPTURE_RUNNER,
-};
-
 static int run_stop_task(const struct agent_config *cfg, const struct task *task);
 static void sleep_millis(long ms);
 static bool is_commit_sha(const char *value);
 
 static volatile sig_atomic_t running = 1;
 static struct metrics_state metrics = {.mu = PTHREAD_MUTEX_INITIALIZER};
+/* Held from taking a chunk of output until it was posted, which keeps the output in order. */
+static pthread_mutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static void secure_zero(void *ptr, size_t len) {
     /* Keep secrets out of reusable heap/stack memory after HTTP responses or env setup. */
@@ -133,11 +128,15 @@ static const char *env_or(const char *key, const char *fallback) {
     return value && value[0] ? value : fallback;
 }
 
+static int positive_env(const char *key, int fallback) {
+    int value = atoi(env_or(key, ""));
+    return value > 0 ? value : fallback;
+}
+
 static void load_config(struct agent_config *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     snprintf(cfg->control_url, sizeof(cfg->control_url), "%s", env_or("FORGE_CONTROL_PLANE_URL", "http://127.0.0.1:8080"));
     snprintf(cfg->token, sizeof(cfg->token), "%s", env_or("FORGE_AGENT_TOKEN", ""));
-    snprintf(cfg->runner_path, sizeof(cfg->runner_path), "%s", env_or("FORGE_RUNNER_PATH", "./bin/forge-build-runner"));
     snprintf(cfg->metrics_socket, sizeof(cfg->metrics_socket), "%s", env_or("FORGE_METRICS_SOCKET", "/tmp/forge-agent-metrics.sock"));
     snprintf(cfg->app_root, sizeof(cfg->app_root), "%s", env_or("FORGE_AGENT_APP_ROOT", "/var/lib/forge-apps"));
     snprintf(cfg->launcher_socket, sizeof(cfg->launcher_socket), "%s", env_or("FORGE_LAUNCHER_SOCKET", "/run/forge-launcher/launcher.sock"));
@@ -146,10 +145,8 @@ static void load_config(struct agent_config *cfg) {
     if (cfg->poll_sleep_seconds <= 0) {
         cfg->poll_sleep_seconds = 2;
     }
-    cfg->build_timeout_seconds = atoi(env_or("FORGE_BUILD_TIMEOUT", "0"));
-    if (cfg->build_timeout_seconds < 0) {
-        cfg->build_timeout_seconds = 0;
-    }
+    cfg->build_timeout_seconds = positive_env("FORGE_BUILD_TIMEOUT", 1800);
+    cfg->git_timeout_seconds = positive_env("FORGE_GIT_TIMEOUT", 300);
     const char *agent_id = getenv("FORGE_AGENT_ID");
     if (agent_id && agent_id[0]) {
         snprintf(cfg->agent_id, sizeof(cfg->agent_id), "%s", agent_id);
@@ -343,16 +340,6 @@ static bool safe_repo_url(const char *value) {
     }
     /* Local repo paths are only allowed for tests/dev flows and must stay under /tmp. */
     return path_under_base(value, "/tmp");
-}
-
-static const char *validated_runner_path(const char *path) {
-    if (strcmp(path, "/usr/local/bin/forge-build-runner") == 0) {
-        return "/usr/local/bin/forge-build-runner";
-    }
-    if (strcmp(path, "./bin/forge-build-runner") == 0) {
-        return "./bin/forge-build-runner";
-    }
-    return NULL;
 }
 
 static bool task_security_valid(const struct agent_config *cfg, const struct task *task) {
@@ -888,30 +875,31 @@ static bool launcher_simple(const struct agent_config *cfg, const struct task *t
     return true;
 }
 
-static long launcher_run(const struct agent_config *cfg, const struct task *task, char *error, size_t error_len) {
+/* Asks the launcher to start the task's app or, when timeout_seconds is positive, one build command. Returns the PID or -1. */
+static long launcher_start(const struct agent_config *cfg, const struct task *task, const char *command, long timeout_seconds, char *error, size_t error_len) {
     char name[256];
     if (!launcher_app_name(cfg, task, name, sizeof(name))) {
         snprintf(error, error_len, "unexpected deployment directory");
         return -1;
     }
-    char *json = strdup("{\"run\":{\"target\":{\"app\":\"");
+    char *json = format_json("{\"%s\":{\"work\":{\"memory_bytes\":%ld,\"cpu\":%.3f,\"task_id\":%ld,\"target\":{\"deployment\":%ld,\"app\":\"",
+                             timeout_seconds > 0 ? "build" : "run", task->memory_bytes, task->cpu > 0 ? task->cpu : 1.0, task->id, task->deployment_id);
     json = json_format_append(json, "%s%s", name);
-    char numbers[512];
-    snprintf(numbers, sizeof(numbers), "\",\"deployment\":%ld},\"port\":%d,\"memory_bytes\":%ld,\"cpu\":%.3f,\"task_id\":%ld,\"commit\":\"",
-             task->deployment_id, task->port, task->memory_bytes, task->cpu > 0 ? task->cpu : 1.0, task->id);
-    if (json) {
-        char *next = format_json("%s%s", json, numbers);
-        free(json);
-        json = next;
-    }
-    json = json_format_append(json, "%s%s", task->commit_sha);
+    json = json_format_append(json, "%s\"},\"commit\":\"%s", task->commit_sha);
     json = json_format_append(json, "%s\",\"request_id\":\"%s", task->request_id);
-    json = json_format_append(json, "%s\",\"command\":\"%s\",\"env\":{", task->run_command);
-    for (int i = 0; i < task->env_count; i++) {
-        json = json_format_append(json, i ? "%s,\"%s\":" : "%s\"%s\":", task->env[i].key);
-        json = json_format_append(json, "%s\"%s\"", task->env[i].value);
+    json = json_format_append(json, "%s\",\"command\":\"%s\"}", command);
+    char number[32];
+    snprintf(number, sizeof(number), "%ld", timeout_seconds > 0 ? timeout_seconds : (long)task->port);
+    if (timeout_seconds > 0) {
+        json = json_format_append(json, "%s,\"timeout_seconds\":%s}}", number);
+    } else {
+        json = json_format_append(json, "%s,\"port\":%s,\"env\":{", number);
+        for (int i = 0; i < task->env_count; i++) {
+            json = json_format_append(json, i ? "%s,\"%s\":" : "%s\"%s\":", task->env[i].key);
+            json = json_format_append(json, "%s\"%s\"", task->env[i].value);
+        }
+        json = json_format_append(json, "%s}}}%s", "");
     }
-    json = json_format_append(json, "%s}}}%s", "");
     if (!json) {
         snprintf(error, error_len, "out of memory");
         return -1;
@@ -927,80 +915,109 @@ static long launcher_run(const struct agent_config *cfg, const struct task *task
     return pid;
 }
 
-/* Reports whether the launched process itself is alive; an open port alone may belong to another process. */
-static bool launcher_app_running(const struct agent_config *cfg, const struct task *task, char *error, size_t error_len) {
+enum work_state {
+    WORK_UNKNOWN,
+    WORK_RUNNING,
+    WORK_FINISHING, /* ended, but some output was not forwarded yet */
+    WORK_SUCCEEDED,
+    WORK_FAILED,
+};
+
+/* Asks how the deployment's app or build command is doing. Fills error unless it is running or ended with status 0. */
+static enum work_state launcher_status(const struct agent_config *cfg, const struct task *task, const char *what, char *error, size_t error_len) {
     json_value_t *response = launcher_operation(cfg, task, "status", NULL, error, error_len);
     if (!response) {
-        return false;
+        return WORK_UNKNOWN;
     }
     char state[32] = "";
     json_value_as_string(json_object_get(response, "state"), state, sizeof(state));
-    bool running_now = strcmp(state, "running") == 0;
-    if (strcmp(state, "exited") == 0) {
+    long code = task_json_long_default(response, "exit_code", -1);
+    enum work_state result = WORK_FAILED;
+    if (strcmp(state, "running") == 0) {
+        result = WORK_RUNNING;
+    } else if (strcmp(state, "exited") != 0) {
+        snprintf(error, error_len, "%s is not running", what);
+        result = WORK_UNKNOWN;
+    } else if (task_json_long_default(response, "output_pending", 0) != 0) {
+        result = WORK_FINISHING;
+    } else if (code == 0) {
+        result = WORK_SUCCEEDED;
+    } else if (task_json_long_default(response, "timed_out", 0) != 0) {
+        snprintf(error, error_len, "%s timed out", what);
+    }
+    if (strcmp(state, "exited") == 0 && task_json_long_default(response, "timed_out", 0) == 0) {
         bool oom = task_json_long_default(response, "oom_killed", 0) != 0;
-        snprintf(error, error_len, "app exited with status %ld%s", task_json_long_default(response, "exit_code", -1),
-                 oom ? " after exceeding its memory limit" : "");
-    } else if (!running_now) {
-        snprintf(error, error_len, "app is not running");
+        snprintf(error, error_len, "%s exited with status %ld%s", what, code, oom ? " after exceeding its memory limit" : "");
     }
     json_value_free(response);
-    return running_now;
+    return result;
 }
 
-/* Forwards up to max_chunks of buffered app output. Returns false when nothing was left. */
-static bool forward_app_logs(const struct agent_config *cfg, int max_chunks) {
-    for (int i = 0; i < max_chunks; i++) {
-        char error[320];
-        json_value_t *response = launcher_call(cfg, "{\"logs\":{}}", error, sizeof(error));
-        if (!response) {
-            return false;
-        }
-        pthread_mutex_lock(&metrics.mu);
-        metrics.running_processes = (int)task_json_long_default(response, "running", 0);
-        pthread_mutex_unlock(&metrics.mu);
-        char *data = json_value_strdup(json_object_get(response, "data"));
-        if (!data) {
-            json_value_free(response);
-            return false;
-        }
-        long task_id = task_json_long_default(response, "task_id", 0);
-        long dropped = task_json_long_default(response, "dropped", 0);
-        char request_id[257] = "";
-        json_value_as_string(json_object_get(response, "request_id"), request_id, sizeof(request_id));
-        json_value_free(response);
-        if (dropped > 0) {
-            char notice[96];
-            snprintf(notice, sizeof(notice), "%ld bytes of app output were dropped", dropped);
-            post_event(cfg, task_id, request_id, "warning", notice);
-        }
-        post_event(cfg, task_id, request_id, "info", data);
-        free(data);
+/* An open port alone may belong to another process, so the app itself has to be alive. */
+static bool launcher_app_running(const struct agent_config *cfg, const struct task *task, char *error, size_t error_len) {
+    return launcher_status(cfg, task, "app", error, error_len) == WORK_RUNNING;
+}
+
+/* Forwards one chunk of buffered output. Returns false when nothing was left. */
+static bool forward_chunk(const struct agent_config *cfg) {
+    char error[320];
+    json_value_t *response = launcher_call(cfg, "{\"logs\":{}}", error, sizeof(error));
+    if (!response) {
+        return false;
     }
+    pthread_mutex_lock(&metrics.mu);
+    metrics.running_processes = (int)task_json_long_default(response, "running", 0);
+    pthread_mutex_unlock(&metrics.mu);
+    char *data = json_value_strdup(json_object_get(response, "data"));
+    if (!data) {
+        json_value_free(response);
+        return false;
+    }
+    long task_id = task_json_long_default(response, "task_id", 0);
+    long dropped = task_json_long_default(response, "dropped", 0);
+    char request_id[257] = "";
+    json_value_as_string(json_object_get(response, "request_id"), request_id, sizeof(request_id));
+    json_value_free(response);
+    if (dropped > 0) {
+        char notice[96];
+        snprintf(notice, sizeof(notice), "%ld bytes of output were dropped", dropped);
+        post_event(cfg, task_id, request_id, "warning", notice);
+    }
+    post_event(cfg, task_id, request_id, "info", data);
+    free(data);
     return true;
 }
 
-/* Polls the launcher for output. The launcher buffers and drops on its own, so a slow control plane never blocks an app. */
+/* Forwards up to max_chunks of buffered output. Returns false when nothing was left. */
+static bool forward_logs(const struct agent_config *cfg, int max_chunks) {
+    bool more = true;
+    for (int i = 0; more && i < max_chunks; i++) {
+        pthread_mutex_lock(&log_mutex);
+        more = forward_chunk(cfg);
+        pthread_mutex_unlock(&log_mutex);
+    }
+    return more;
+}
+
+/* Polls the launcher for output. The launcher buffers the output of apps and drops the oldest on its own, so a slow control plane never blocks an app. */
 static void *app_log_thread(void *arg) {
     const struct agent_config *cfg = arg;
     while (running) {
-        if (!forward_app_logs(cfg, 64)) {
+        if (!forward_logs(cfg, 64)) {
             sleep_millis(500);
         }
     }
     return NULL;
 }
 
-// Runs a controlled child command, captures its output, and streams that output back to the control plane as task events.
-static int run_capture(const struct agent_config *cfg, long task_id, const char *request_id, enum capture_program program, char *const argv[], const char *cwd, int timeout_seconds, const char *const child_env[]) {
-    /* The child gets exactly these variables; the agent's own environment holds the agent token. */
-    char *envp[MAX_CHILD_ENV + 1];
-    int env_count = 0;
-    envp[env_count++] = CHILD_PATH;
-    envp[env_count++] = "LANG=C.UTF-8";
-    for (size_t i = 0; child_env && child_env[i] && env_count < MAX_CHILD_ENV; i++) {
-        envp[env_count++] = (char *)child_env[i];
-    }
-    envp[env_count] = NULL;
+static long elapsed_millis(const struct timespec *start) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (now.tv_sec - start->tv_sec) * 1000L + (now.tv_nsec - start->tv_nsec) / 1000000L;
+}
+
+/* Runs git with exactly the given environment and streams its output back as task events. Returns its exit status, or 124 after a timeout. */
+static int run_git_process(const struct agent_config *cfg, const struct task *task, char *const argv[], char *const envp[]) {
     int pipefd[2];
     if (pipe2(pipefd, O_CLOEXEC) < 0) {
         return 127;
@@ -1012,123 +1029,54 @@ static int run_capture(const struct agent_config *cfg, long task_id, const char 
         return 127;
     }
     if (pid == 0) {
-        close(pipefd[0]);
+        /* Own process group, because git starts transport helpers that have to end with it. */
+        setpgid(0, 0);
         dup2(pipefd[1], STDOUT_FILENO);
         dup2(pipefd[1], STDERR_FILENO);
         close_range(3, ~0U, 0);
         signal(SIGPIPE, SIG_DFL);
-        if (cwd && cwd[0]) {
-            if (chdir(cwd) < 0) {
-                fprintf(stderr, "chdir(%s): %s\n", cwd, strerror(errno));
-                _exit(127);
-            }
-        }
-        if (program == CAPTURE_GIT) {
-            execve("/usr/bin/git", argv, envp);
-            fprintf(stderr, "execve(git): %s\n", strerror(errno));
-        } else if (program == CAPTURE_RUNNER) {
-            const char *runner_path = validated_runner_path(cfg->runner_path);
-            if (runner_path) {
-                execve(runner_path, argv, envp);
-                fprintf(stderr, "execve(%s): %s\n", runner_path, strerror(errno));
-            } else {
-                fprintf(stderr, "forge-agent: invalid runner path\n");
-            }
-        } else {
-            fprintf(stderr, "forge-agent: invalid capture program\n");
-        }
+        execve("/usr/bin/git", argv, envp);
         _exit(127);
     }
+    setpgid(pid, pid);
     close(pipefd[1]);
     char buffer[READ_CHUNK + 1];
+    long limit = (long)cfg->git_timeout_seconds * 1000L;
     bool timed_out = false;
     struct timespec start;
-    if (timeout_seconds > 0) {
-        clock_gettime(CLOCK_MONOTONIC, &start);
-    }
+    clock_gettime(CLOCK_MONOTONIC, &start);
     while (true) {
-        if (timeout_seconds > 0 && !timed_out) {
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000L + (now.tv_nsec - start.tv_nsec) / 1000000L;
-            long deadline_ms = (long)timeout_seconds * 1000L;
-            if (elapsed_ms >= deadline_ms) {
-                timed_out = true;
-                kill(pid, SIGTERM);
-            }
-        }
-
-        int wait_ms = 1000;
-        if (timeout_seconds > 0 && !timed_out) {
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            long elapsed_ms = (now.tv_sec - start.tv_sec) * 1000L + (now.tv_nsec - start.tv_nsec) / 1000000L;
-            long remaining_ms = (long)timeout_seconds * 1000L - elapsed_ms;
-            if (remaining_ms < wait_ms) {
-                wait_ms = (int)remaining_ms;
-            }
-            if (wait_ms < 1) {
-                wait_ms = 1;
-            }
-        }
-
-        struct pollfd pfd = {.fd = pipefd[0], .events = POLLIN | POLLHUP};
-        int pr = poll(&pfd, 1, wait_ms);
-        if (pr < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
+        long left = limit - elapsed_millis(&start);
+        if (left <= 0) {
+            timed_out = true;
+            kill(-pid, SIGKILL);
             break;
         }
-        if (pr == 0) {
+        struct pollfd pfd = {.fd = pipefd[0], .events = POLLIN};
+        int ready = poll(&pfd, 1, left < 1000 ? (int)left : 1000);
+        if (ready == 0 || (ready < 0 && errno == EINTR)) {
             continue;
         }
-        ssize_t n = read(pipefd[0], buffer, READ_CHUNK);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            break;
+        ssize_t n = ready < 0 ? -1 : read(pipefd[0], buffer, READ_CHUNK);
+        if (n < 0 && errno == EINTR) {
+            continue;
         }
-        if (n == 0) {
+        if (n <= 0) {
             break;
         }
         buffer[n] = '\0';
         fputs(buffer, stdout);
-        post_event(cfg, task_id, request_id, "info", buffer);
+        post_event(cfg, task->id, task->request_id, "info", buffer);
     }
     close(pipefd[0]);
     int status = 0;
-    if (timed_out) {
-        struct timespec grace_start;
-        clock_gettime(CLOCK_MONOTONIC, &grace_start);
-        while (true) {
-            pid_t waited = waitpid(pid, &status, WNOHANG);
-            if (waited == pid || (waited < 0 && errno == ECHILD)) {
-                break;
-            }
-            struct timespec now;
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            long elapsed_ms = (now.tv_sec - grace_start.tv_sec) * 1000L + (now.tv_nsec - grace_start.tv_nsec) / 1000000L;
-            if (elapsed_ms >= 5000) {
-                kill(pid, SIGKILL);
-                break;
-            }
-            sleep_millis(100);
-        }
-    }
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
     }
     if (timed_out) {
+        post_event(cfg, task->id, task->request_id, "error", "git timed out");
         return 124;
     }
-    if (WIFEXITED(status)) {
-        return WEXITSTATUS(status);
-    }
-    if (WIFSIGNALED(status)) {
-        return 128 + WTERMSIG(status);
-    }
-    return 127;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 127;
 }
 
 static void join_path(char *out, size_t out_len, const char *a, const char *b) {
@@ -1251,14 +1199,17 @@ static int write_askpass_helper(char *path, size_t path_len) {
 
 /* Runs git without any user or system configuration, so nothing a build left behind can change what git executes. */
 static int run_git(const struct agent_config *cfg, const struct task *task, char *const argv[], const struct repo_credential *credential) {
-    const char *child_env[MAX_CHILD_ENV] = {
+    /* Exactly these variables: the agent's own environment holds the agent token. */
+    char *envp[10] = {
+        CHILD_PATH,
+        "LANG=C.UTF-8",
         "HOME=/nonexistent",
         "GIT_CONFIG_GLOBAL=/dev/null",
         "GIT_CONFIG_NOSYSTEM=1",
         "GIT_TERMINAL_PROMPT=0",
     };
     if (!credential || !credential->has_credential) {
-        return run_capture(cfg, task->id, task->request_id, CAPTURE_GIT, argv, NULL, 0, child_env);
+        return run_git_process(cfg, task, argv, envp);
     }
     /* GIT_ASKPASS keeps credentials out of git command arguments, which other processes can read. */
     char askpass_path[128];
@@ -1272,10 +1223,10 @@ static int run_git(const struct agent_config *cfg, const struct task *task, char
     snprintf(askpass_env, sizeof(askpass_env), "GIT_ASKPASS=%s", askpass_path);
     snprintf(username_env, sizeof(username_env), "GIT_USERNAME=%s", credential->username);
     snprintf(password_env, sizeof(password_env), "GIT_PASSWORD=%s", credential->password);
-    child_env[4] = askpass_env;
-    child_env[5] = username_env;
-    child_env[6] = password_env;
-    int code = run_capture(cfg, task->id, task->request_id, CAPTURE_GIT, argv, NULL, 0, child_env);
+    envp[6] = askpass_env;
+    envp[7] = username_env;
+    envp[8] = password_env;
+    int code = run_git_process(cfg, task, argv, envp);
     secure_zero(password_env, sizeof(password_env));
     unlink(askpass_path);
     return code;
@@ -1315,30 +1266,35 @@ static int checkout_repo(const struct agent_config *cfg, const struct task *task
     return code;
 }
 
-/* Runs every build command and returns NULL, or the reason the build failed. */
-static const char *run_build_commands(const struct agent_config *cfg, const struct task *task, char *src) {
-    char home[640];
-    char memory[64];
-    char cpu_quota[64];
-    snprintf(home, sizeof(home), "HOME=%s/home", task->workdir);
-    const char *child_env[] = {home, NULL};
-    snprintf(memory, sizeof(memory), "%ld", task->memory_bytes);
-    long quota = (long)(task->cpu * 100000.0);
-    snprintf(cpu_quota, sizeof(cpu_quota), "%ld", quota > 0 ? quota : 100000);
-
+/* Runs every build command in the launcher. Returns false after writing the reason to error. */
+static bool run_build_commands(const struct agent_config *cfg, const struct task *task, char *error, size_t error_len) {
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
     for (int i = 0; i < task->build_command_count; i++) {
-        /* Each build command gets its own short-lived cgroup name for accounting and cleanup. */
-        char cgroup[128];
-        snprintf(cgroup, sizeof(cgroup), "build-%ld-%d", task->id, i);
         post_event(cfg, task->id, task->request_id, "info", task->build_commands[i]);
-        char *argv[] = {(char *)cfg->runner_path, "--require-isolation", "--workdir", src, "--cgroup", cgroup,
-                        "--memory-bytes", memory, "--cpu-quota", cpu_quota, "--", "/bin/sh", "-lc", task->build_commands[i], NULL};
-        int code = run_capture(cfg, task->id, task->request_id, CAPTURE_RUNNER, argv, NULL, cfg->build_timeout_seconds, child_env);
-        if (code != 0) {
-            return code == 124 ? "build command timed out" : "build command failed";
+        /* The limit covers the whole build. The launcher enforces it, even if the agent is gone. */
+        long left = cfg->build_timeout_seconds - elapsed_millis(&start) / 1000;
+        if (launcher_start(cfg, task, task->build_commands[i], left > 0 ? left : 1, error, error_len) < 0) {
+            return false;
+        }
+        enum work_state state = WORK_RUNNING;
+        while (state == WORK_RUNNING || state == WORK_FINISHING) {
+            if (!running) {
+                snprintf(error, error_len, "the agent was stopped during the build");
+                return false;
+            }
+            if (!forward_logs(cfg, 1)) {
+                sleep_millis(200);
+            }
+            state = launcher_status(cfg, task, "build command", error, error_len);
+        }
+        /* The log thread may still be posting the last chunk; this waits for it. */
+        forward_logs(cfg, 1);
+        if (state != WORK_SUCCEEDED) {
+            return false;
         }
     }
-    return NULL;
+    return true;
 }
 
 static int run_build_task(const struct agent_config *cfg, const struct task *task) {
@@ -1361,17 +1317,19 @@ static int run_build_task(const struct agent_config *cfg, const struct task *tas
     }
     char src[768];
     join_path(src, sizeof(src), task->workdir, "src");
-    const char *failure = checkout_repo(cfg, task, src) != 0 ? "repository checkout failed" : run_build_commands(cfg, task, src);
-    /* The tree leaves the build UID before success is reported, so no later build can change it. */
-    if (!failure && !launcher_simple(cfg, task, "handoff", task->commit_sha, error, sizeof(error))) {
-        failure = error;
+    /* The tree changes hands before any code of the repository runs, and git never runs on it again. */
+    bool built = false;
+    if (checkout_repo(cfg, task, src) != 0) {
+        snprintf(error, sizeof(error), "repository checkout failed");
+    } else if (launcher_simple(cfg, task, "handoff", task->commit_sha, error, sizeof(error))) {
+        built = run_build_commands(cfg, task, error, sizeof(error));
     }
-    if (failure) {
+    if (!built) {
         char cleanup_error[320];
         if (!launcher_simple(cfg, task, "stop", NULL, cleanup_error, sizeof(cleanup_error))) {
             fprintf(stderr, "forge-agent: cannot remove failed build %ld: %s\n", task->deployment_id, cleanup_error);
         }
-        complete_task(cfg, task->id, task->request_id, "failed", failure, 0, 0);
+        complete_task(cfg, task->id, task->request_id, "failed", error, 0, 0);
         return 1;
     }
     complete_task(cfg, task->id, task->request_id, "succeeded", "build completed", 0, 0);
@@ -1425,7 +1383,7 @@ static bool health_check_once(int port, const char *path) {
 
 static int run_app_task(const struct agent_config *cfg, const struct task *task) {
     char error[320] = "health checks failed";
-    long pid = launcher_run(cfg, task, error, sizeof(error));
+    long pid = launcher_start(cfg, task, task->run_command, 0, error, sizeof(error));
     int interval = duration_seconds(task->health_interval, 10);
     int retries = task->health_retries > 0 ? task->health_retries : 3;
     for (int i = 0; pid > 0 && i < retries; i++) {
@@ -1440,7 +1398,7 @@ static int run_app_task(const struct agent_config *cfg, const struct task *task)
         }
     }
     /* Also after a failed start: without an answer the app may be running. `stop` discards buffered output, which is what explains the failure. */
-    forward_app_logs(cfg, 64);
+    forward_logs(cfg, 64);
     char stop_error[320];
     if (!launcher_simple(cfg, task, "stop", NULL, stop_error, sizeof(stop_error))) {
         post_event(cfg, task->id, task->request_id, "error", stop_error);
