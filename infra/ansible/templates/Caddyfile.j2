@@ -4,6 +4,8 @@
 	{% if forge_caddy_dns_cloudflare_enabled | bool %}
 	acme_dns cloudflare {env.CF_API_TOKEN}
 	{% endif %}
+	# Caddy asks Forge before issuing on-demand certificates, so unknown
+	# hostnames cannot trigger arbitrary ACME requests.
 	on_demand_tls {
 		ask http://127.0.0.1:8080/api/v1/tls/ask
 	}

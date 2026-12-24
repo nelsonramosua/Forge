@@ -118,6 +118,10 @@ type scanner interface {
 
 var ErrTaskAlreadyCompleted = errors.New("task already completed")
 
+// Open creates the SQLite store, enables the connection-level pragmas in
+// sqliteDSN, and applies every embedded migration. Forge keeps this path
+// dependency-light on purpose: SQLite WAL is enough for a single-node control
+// plane while still allowing concurrent readers.
 func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
 		return nil, err
@@ -157,6 +161,9 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
+// sqliteDSN encodes the durability and concurrency assumptions for Forge's
+// state layer. WAL gives readers a non-blocking view while writes stay
+// serialized; busy_timeout absorbs short writer contention during scheduling.
 func sqliteDSN(path string) string {
 	u := url.URL{Scheme: "file", Path: path}
 	q := u.Query()

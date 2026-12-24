@@ -1,5 +1,11 @@
 #define _GNU_SOURCE
 
+/*
+ * forge-build-runner executes one build command inside the Linux isolation
+ * primitives Forge uses instead of a container runtime: cgroups v2 for limits
+ * and user/PID/mount namespaces for process separation.
+ */
+
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
@@ -37,6 +43,7 @@ static void usage(const char *program) {
 }
 
 static int write_file(const char *path, const char *value) {
+    /* O_NOFOLLOW avoids accidentally writing through symlinks in privileged cgroup paths. */
     int fd = open(path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
         return -1;
@@ -59,6 +66,7 @@ static int write_file(const char *path, const char *value) {
 }
 
 static bool safe_cgroup_name(const char *name) {
+    /* Cgroup names are appended under /sys/fs/cgroup/forge; keep them path-safe. */
     if (!name || !name[0] || name[0] == '.' || name[0] == '-') {
         return false;
     }
@@ -171,6 +179,7 @@ static int child_main(void *arg) {
     const struct runner_config *cfg = child->cfg;
 
     if (child->sync_fd >= 0) {
+        /* The parent writes uid/gid maps before releasing the namespaced child. */
         char ready = 0;
         if (read(child->sync_fd, &ready, 1) != 1) {
             _exit(127);
@@ -247,6 +256,11 @@ static int setup_user_namespace(pid_t pid) {
 }
 
 static int run_isolated(const struct runner_config *cfg, const char *cgroup_path) {
+    /*
+     * In production the agent passes --require-isolation, so namespace setup
+     * failures fail closed. Local/dev runs can fall back to fork for easier
+     * iteration on hosts without user namespaces enabled.
+     */
     void *stack = malloc(STACK_SIZE);
     if (!stack) {
         if (cfg->require_isolation) {
@@ -312,6 +326,7 @@ static bool parse_args(int argc, char **argv, struct runner_config *cfg) {
     int i = 1;
     while (i < argc) {
         if (strcmp(argv[i], "--") == 0) {
+            /* Only the agent's canonical shell invocation is accepted. */
             if (i + 4 != argc || strcmp(argv[i + 1], "/bin/sh") != 0 || strcmp(argv[i + 2], "-lc") != 0) {
                 return false;
             }

@@ -264,6 +264,8 @@ resource "aws_route_table" "private" {
 }
 
 resource "aws_route" "private_default" {
+  # Workers stay private by default, but builds still need outbound access for
+  # Git clones and package registries. NAT is the explicit cost/security tradeoff.
   count                  = var.create_nat_gateway ? 1 : 0
   route_table_id         = aws_route_table.private.id
   destination_cidr_block = "0.0.0.0/0"
@@ -276,6 +278,8 @@ resource "aws_route_table_association" "private" {
 }
 
 resource "aws_security_group" "control_plane" {
+  # The control plane is the public edge. Only HTTP(S) is internet-facing;
+  # operational ports stay limited to the admin CIDR or internal VPC.
   name        = "forge-control-plane"
   description = "Forge control-plane ingress"
   vpc_id      = aws_vpc.forge.id
@@ -350,6 +354,8 @@ resource "aws_security_group" "control_plane" {
 }
 
 resource "aws_security_group" "worker" {
+  # Workers accept traffic only from the control-plane security group. Caddy,
+  # Prometheus, and SSH all cross this private boundary through the control VM.
   name        = "forge-worker"
   description = "Forge worker ingress"
   vpc_id      = aws_vpc.forge.id
@@ -425,8 +431,10 @@ resource "aws_instance" "control_plane" {
 }
 
 resource "aws_instance" "worker" {
-  ami                         = local.worker_arch == "arm64" ? data.aws_ami.ubuntu_jammy_arm64.id : data.aws_ami.ubuntu_jammy_x86.id
-  instance_type               = var.worker_instance_type
+  ami           = local.worker_arch == "arm64" ? data.aws_ami.ubuntu_jammy_arm64.id : data.aws_ami.ubuntu_jammy_x86.id
+  instance_type = var.worker_instance_type
+  # With NAT enabled, the worker has no public IP. Disabling NAT is supported
+  # for cheaper experiments, but it intentionally weakens the production shape.
   subnet_id                   = var.create_nat_gateway ? aws_subnet.private.id : aws_subnet.public.id
   vpc_security_group_ids      = [aws_security_group.worker.id]
   key_name                    = aws_key_pair.forge.key_name
@@ -460,6 +468,8 @@ resource "aws_route53_record" "root_a" {
 }
 
 resource "aws_route53_record" "wildcard_a" {
+  # App hosts are subdomains created dynamically by Forge/Caddy, so DNS points a
+  # wildcard at the control plane and TLS issuance is gated by /api/v1/tls/ask.
   count   = var.manage_route53 && var.route53_zone_id != "" ? 1 : 0
   zone_id = var.route53_zone_id
   name    = "*.${var.base_domain}"

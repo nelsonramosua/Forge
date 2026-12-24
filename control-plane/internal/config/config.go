@@ -39,6 +39,9 @@ type Config struct {
 	MaxTasksPerAgent       int
 }
 
+// FromEnv builds the runtime configuration and applies conservative defaults.
+// Validation happens here so the control plane never starts with empty tokens,
+// an empty allowlist, or an invalid secret-encryption key.
 func FromEnv() (Config, error) {
 	cfg := Config{
 		Addr:                   env("FORGE_ADDR", ":8080"),

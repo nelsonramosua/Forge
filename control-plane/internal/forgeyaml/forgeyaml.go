@@ -42,6 +42,9 @@ type HealthConfig struct {
 	Retries  int    `json:"retries" yaml:"retries"`
 }
 
+// Parse validates forge.yaml before a deployment reaches any worker. Unknown
+// fields are rejected deliberately: a typo in the manifest should fail at the
+// control plane instead of becoming a partially-created build task.
 func Parse(data []byte) (Config, error) {
 	cfg := Config{
 		Health: HealthConfig{
@@ -126,6 +129,8 @@ func validate(cfg Config) (Config, error) {
 	return cfg, nil
 }
 
+// ParseMemory accepts the small human-facing unit set used in forge.yaml and
+// normalizes it to bytes for cgroup memory.max.
 func ParseMemory(value string) (int64, error) {
 	value = strings.TrimSpace(strings.ToUpper(value))
 	if value == "" {

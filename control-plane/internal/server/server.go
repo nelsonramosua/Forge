@@ -66,6 +66,9 @@ func New(cfg config.Config, st *store.Store, vt *vault.Vault) *Server {
 	}
 }
 
+// Run starts the HTTP API plus the background control loops. The scheduler and
+// route sync are intentionally in-process so SQLite remains the single source
+// of truth for this small deployment platform.
 func (s *Server) Run(ctx context.Context) error {
 	if err := os.MkdirAll(s.cfg.WorkDir, 0750); err != nil {
 		return err
@@ -108,6 +111,9 @@ func (s *Server) syncRunningRoutesWithRetry(ctx context.Context) {
 	}
 }
 
+// syncRunningRoutes rebuilds Caddy routes from database state. This is the
+// startup/recovery path that fixes proxy drift after a control-plane restart or
+// a failed route update.
 func (s *Server) syncRunningRoutes(ctx context.Context) error {
 	if !s.proxy.Enabled() {
 		return nil
@@ -722,6 +728,8 @@ func (s *Server) handleRepoCredentialPut(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *Server) handleTLSAsk(w http.ResponseWriter, r *http.Request) {
+	// Caddy calls this during On-Demand TLS. Only the base domain and hosts with
+	// running deployments are allowed to receive certificates.
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w)
 		return
@@ -758,6 +766,8 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w)
 		return
 	}
+	// Webhook bodies are bounded before signature verification so a public
+	// endpoint cannot force unbounded memory growth.
 	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -814,6 +824,8 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The manifest is cloned and validated here so bad YAML fails before any
+	// worker task, port allocation, or process launch exists.
 	appConfig, resolvedCommit, err := s.cloneAndParseForgeYAML(r.Context(), repoURL, repoFullName, branch, payload.After)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -922,6 +934,7 @@ func (s *Server) handleAgentRepoCredential(w http.ResponseWriter, r *http.Reques
 		methodNotAllowed(w)
 		return
 	}
+	// Credentials are task-scoped and should never be cached by an intermediary.
 	w.Header().Set("Cache-Control", "no-store")
 	task, ok, err := s.store.GetTask(r.Context(), taskID)
 	if err != nil {
@@ -1331,6 +1344,8 @@ func (s *Server) schedulerLoop(ctx context.Context) {
 	lastTaskEventPrune := time.Time{}
 	lastDeploymentReconcile := time.Now()
 	for {
+		// This loop is Forge's small control loop: retry due work, assign new
+		// work, expire stale leases, reconcile reality, and prune old logs.
 		if err := s.retryDueFailedDeployments(ctx, time.Now()); err != nil {
 			log.Printf("retry failed deployments: %v", err)
 		}
@@ -1363,6 +1378,8 @@ func (s *Server) schedulerLoop(ctx context.Context) {
 }
 
 func (s *Server) sweepStaleWork(ctx context.Context, now time.Time) error {
+	// Leases recover deployments/tasks abandoned by a dead control-plane request
+	// or an agent that disappeared mid-build.
 	if s.cfg.DeploymentLeaseTimeout > 0 {
 		deployments, err := s.store.StaleDeploymentsByStatuses(ctx, []string{"pending", "building", "deploying"}, now.Add(-s.cfg.DeploymentLeaseTimeout))
 		if err != nil {
@@ -1422,6 +1439,8 @@ func (s *Server) expireTask(ctx context.Context, task store.Task, reason string)
 		return nil
 	}
 	if taskAction(task.PayloadJSON) != "stop" {
+		// A failed build/run task should leave users on the last healthy route
+		// whenever one still exists for this host.
 		previous, ok, err := s.store.LatestRunningDeploymentByHostExcluding(ctx, deployment.Host, deployment.ID)
 		if err != nil {
 			return err
@@ -1447,6 +1466,8 @@ func (s *Server) cleanupRoutesForAppIfNoRunningDeployments(ctx context.Context, 
 }
 
 func (s *Server) reconcileRunningDeployments(ctx context.Context) error {
+	// SQLite can say "running" after a process exits or an agent restarts. This
+	// reconciliation pass turns persisted state back into observed reality.
 	deployments, err := s.store.ListDeploymentsByStatus(ctx, "running")
 	if err != nil {
 		return err
@@ -1509,6 +1530,8 @@ func (s *Server) deploymentHealthy(ctx context.Context, deployment store.Deploym
 	if !strings.HasPrefix(appConfig.Health.Path, "/") {
 		return false, "invalid health path", nil
 	}
+	// Reconciliation probes are intentionally bounded so one slow app cannot
+	// stall the scheduler loop for the full user-facing health-check interval.
 	timeout := boundedDuration(appConfig.Health.Timeout, 2*time.Second, 100*time.Millisecond, 2*time.Second)
 	interval := boundedDuration(appConfig.Health.Interval, 500*time.Millisecond, 0, time.Second)
 	attempts := appConfig.Health.Retries
@@ -1555,6 +1578,8 @@ func (s *Server) deploymentHealthy(ctx context.Context, deployment store.Deploym
 }
 
 func preserveRunningDeploymentOnHealthFailure(reason string) bool {
+	// If an agent is merely offline/missing, the process may still be serving
+	// traffic. Keep the route and record an observation instead of failing it.
 	switch reason {
 	case "assigned agent is offline", "assigned agent is missing":
 		return true
@@ -1623,6 +1648,8 @@ func (s *Server) schedulePending(ctx context.Context) error {
 			}
 			continue
 		}
+		// Scheduling is based on the latest heartbeat capacity snapshot plus a
+		// per-agent active-task cap to avoid piling builds onto one worker.
 		agent, ok := chooseAgent(agentsWithTaskCapacity(agents, activeTasks, s.cfg.MaxTasksPerAgent), appConfig.Resources.CPU, appConfig.Resources.MemoryBytes)
 		if !ok {
 			continue
@@ -1671,6 +1698,8 @@ func (s *Server) retryDueFailedDeployments(ctx context.Context, now time.Time) e
 		return err
 	}
 	for _, deployment := range failedDeployments {
+		// Only retry the latest deployment for an app; older failures should not
+		// resurrect themselves after a newer push has already superseded them.
 		if _, ok := latestByID[deployment.ID]; !ok {
 			continue
 		}
@@ -1764,6 +1793,8 @@ func agentsWithTaskCapacity(agents []store.Agent, activeTasks map[string]int, ma
 }
 
 func chooseDeploymentPortForAgent(deploymentID int64, used map[int]bool, start int, end int, agentAddress string) (int, error) {
+	// Start with Forge's deterministic port choice, then probe the worker to
+	// avoid reusing a port still held by an orphaned process.
 	for {
 		port, err := chooseDeploymentPort(deploymentID, used, start, end)
 		if err != nil {
@@ -1777,6 +1808,7 @@ func chooseDeploymentPortForAgent(deploymentID int64, used map[int]bool, start i
 }
 
 func portAppearsBound(agentAddress string, port int) bool {
+	// The database tracks assigned ports, but the kernel is the final authority.
 	if strings.TrimSpace(agentAddress) == "" || port <= 0 {
 		return false
 	}
@@ -1806,6 +1838,8 @@ func (s *Server) enqueueRunTask(ctx context.Context, deployment store.Deployment
 		return err
 	}
 	if deployment.TargetPort <= 0 || usedPorts[deployment.TargetPort] || portAppearsBound(agent.Address, deployment.TargetPort) {
+		// The manifest's run.port is only a fallback. The control plane owns the
+		// real host port and injects it as $PORT when the app starts.
 		port, err := chooseDeploymentPortForAgent(deployment.ID, usedPorts, s.cfg.AppPortStart, s.cfg.AppPortEnd, agent.Address)
 		if err != nil {
 			return err
@@ -1860,6 +1894,8 @@ func (s *Server) finishRunTask(ctx context.Context, deployment store.Deployment,
 	}
 	dial := fmt.Sprintf("%s:%d", agent.Address, port)
 
+	// Persist the chosen port before touching Caddy so rollback/reconciliation
+	// have enough data to restore the route if the proxy update fails later.
 	if err := s.store.MarkDeploymentRunning(ctx, deployment.ID, port); err != nil {
 		return err
 	}
@@ -1877,6 +1913,8 @@ func (s *Server) finishRunTask(ctx context.Context, deployment store.Deployment,
 	}
 
 	for _, previous := range previousDeployments {
+		// Traffic has moved to the new healthy process; old processes can now be
+		// stopped asynchronously by their owning agents.
 		if stopErr := s.enqueueStopTask(ctx, previous); stopErr != nil {
 			log.Printf("stop enqueue failed for deployment %d: %v", previous.ID, stopErr)
 			if err := s.markDeploymentFailed(ctx, previous, stopErr.Error(), false); err != nil {
@@ -1929,6 +1967,8 @@ func (s *Server) enqueueStopTask(ctx context.Context, deployment store.Deploymen
 }
 
 func (s *Server) rollbackDeploymentRoute(ctx context.Context, deployment store.Deployment) error {
+	// Rollback is a proxy operation: point Caddy back to the previous healthy
+	// process that the worker has not yet stopped.
 	agent, ok, err := s.store.GetAgent(ctx, deployment.AssignedAgentID)
 	if err != nil {
 		return err
@@ -1952,6 +1992,8 @@ func (s *Server) rollbackDeploymentRoute(ctx context.Context, deployment store.D
 func (s *Server) taskPayload(ctx context.Context, deployment store.Deployment, appConfig forgeyaml.Config) (map[string]interface{}, error) {
 	env := make(map[string]string)
 	for _, key := range appConfig.Env {
+		// Only secrets explicitly listed in forge.yaml are decrypted into the
+		// task payload for a deployment.
 		secret, ok, err := s.store.GetSecret(ctx, appConfig.Name, key)
 		if err != nil {
 			return nil, err
@@ -1974,6 +2016,8 @@ func (s *Server) taskPayload(ctx context.Context, deployment store.Deployment, a
 		}
 		hasRepoCredential = has
 	}
+	// The payload tells the agent whether a repo credential exists, not the
+	// credential itself. The agent must request it after claiming the task.
 	return map[string]interface{}{
 		"deployment_id":            deployment.ID,
 		"app_name":                 appConfig.Name,
@@ -2662,6 +2706,8 @@ func (s *Server) authorizeLocalhostOrAdmin(w http.ResponseWriter, r *http.Reques
 }
 
 func constantTimeTokenEqual(got string, want string) bool {
+	// Empty configured tokens fail closed, and non-empty comparisons avoid
+	// leaking which byte failed first.
 	if got == "" || want == "" {
 		return false
 	}

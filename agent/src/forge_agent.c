@@ -1,5 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 
+/*
+ * forge-agent runs on worker hosts. It polls the control plane for tasks,
+ * checks out allowed repositories, invokes forge-build-runner for isolated
+ * builds, starts app processes, health-checks them, and exposes worker metrics.
+ */
+
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -118,6 +124,7 @@ static volatile sig_atomic_t running = 1;
 static struct metrics_state metrics = {.mu = PTHREAD_MUTEX_INITIALIZER};
 
 static void secure_zero(void *ptr, size_t len) {
+    /* Keep secrets out of reusable heap/stack memory after HTTP responses or env setup. */
     volatile unsigned char *p = (volatile unsigned char *)ptr;
     while (len--) {
         *p++ = 0;
@@ -371,6 +378,7 @@ static bool safe_repo_url(const char *value) {
     if (safe_github_repo_url(value)) {
         return true;
     }
+    /* Local repo paths are only allowed for tests/dev flows and must stay under /tmp. */
     return path_under_base(value, "/tmp");
 }
 
@@ -385,6 +393,10 @@ static const char *validated_runner_path(const char *path) {
 }
 
 static bool task_security_valid(const struct agent_config *cfg, const struct task *task) {
+    /*
+     * The control plane is trusted, but the agent still validates task paths and
+     * repo identifiers before touching the filesystem or running git.
+     */
     return path_under_base(task->workdir, cfg->app_root) &&
            safe_repo_url(task->repo_url) &&
            (!task->repo_full_name[0] || safe_repo_full_name(task->repo_full_name)) &&
@@ -992,6 +1004,10 @@ static bool parse_repo_credential(const char *json, struct repo_credential *cred
 }
 
 static int fetch_repo_credential(const struct agent_config *cfg, const struct task *task, struct repo_credential *credential) {
+    /*
+     * Repo tokens are fetched just-in-time and only for the task currently
+     * claimed by this agent. They are not stored on disk by the worker.
+     */
     memset(credential, 0, sizeof(*credential));
     if (!safe_github_repo_url(task->repo_url)) {
         return 0;
@@ -1070,6 +1086,10 @@ static int run_git_capture(const struct agent_config *cfg, const struct task *ta
     if (!credential || !credential->has_credential) {
         return run_capture(cfg, task->id, task->request_id, CAPTURE_GIT, argv, cwd, 0);
     }
+    /*
+     * GIT_ASKPASS keeps credentials out of git command arguments and disables
+     * interactive prompts, which matters when the agent runs under systemd.
+     */
     char askpass_path[128];
     if (write_askpass_helper(askpass_path, sizeof(askpass_path)) != 0) {
         post_event(cfg, task->id, task->request_id, "error", "credential helper setup failed");
@@ -1171,6 +1191,7 @@ static int run_build_task(const struct agent_config *cfg, const struct task *tas
     snprintf(cpu_quota, sizeof(cpu_quota), "%ld", quota);
 
     for (int i = 0; i < task->build_command_count; i++) {
+        /* Each build command gets its own short-lived cgroup name for accounting and cleanup. */
         char cgroup[128];
         snprintf(cgroup, sizeof(cgroup), "build-%ld-%d", task->id, i);
         post_event(cfg, task->id, task->request_id, "info", task->build_commands[i]);
@@ -1230,6 +1251,7 @@ static int write_file(const char *path, const char *value) {
 }
 
 static void attach_process_cgroup(const struct task *task, pid_t pid) {
+    /* Runtime processes live in a deployment-scoped cgroup so stop tasks can kill the whole app tree. */
     char cgroup_path[512];
     snprintf(cgroup_path, sizeof(cgroup_path), "/sys/fs/cgroup/forge/run-%ld", task->deployment_id);
     if (mkdir_p(cgroup_path) < 0) {
@@ -1398,6 +1420,7 @@ static int run_app_task(const struct agent_config *cfg, const struct task *task)
             fprintf(stderr, "chdir(%s): %s\n", src, strerror(errno));
             _exit(127);
         }
+        /* $PORT is owned by Forge; apps should bind to this value, not a hard-coded port. */
         char port_text[32];
         snprintf(port_text, sizeof(port_text), "%d", task->port);
         setenv("PORT", port_text, 1);
@@ -1439,6 +1462,7 @@ static int run_app_task(const struct agent_config *cfg, const struct task *task)
     for (int i = 0; i < retries; i++) {
         sleep((unsigned int)interval);
         if (health_check_once(task->port, task->health_path)) {
+            /* After the task succeeds, the app keeps running and a detached monitor reaps it later. */
             complete_task(cfg, task->id, task->request_id, "succeeded", "health checks passed", pid, task->port);
             monitor_process_exit(pid);
             return 0;
@@ -1533,6 +1557,7 @@ static void handle_task(const struct agent_config *cfg, const char *json) {
 }
 
 static int kill_cgroup_processes(const char *cgroup_path) {
+    /* cgroup.kill is atomic on newer kernels; fall back to SIGTERM/SIGKILL over cgroup.procs. */
     char file[1024];
     if (snprintf(file, sizeof(file), "%s/cgroup.kill", cgroup_path) < (int)sizeof(file)) {
         int fd = open(file, O_WRONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -1582,6 +1607,10 @@ static int run_stop_task(const struct agent_config *cfg, const struct task *task
 }
 
 static void *metrics_server_thread(void *arg) {
+    /*
+     * Metrics are served over a Unix socket. forge-exporter is responsible for
+     * exposing them as TCP HTTP for Prometheus to scrape.
+     */
     struct agent_config *cfg = (struct agent_config *)arg;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {

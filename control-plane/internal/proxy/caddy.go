@@ -17,6 +17,8 @@ type Caddy struct {
 	mu       sync.Mutex
 }
 
+// NewCaddy returns a client for Caddy's local Admin API. An empty URL keeps the
+// proxy layer disabled, which is useful for tests and local control-plane work.
 func NewCaddy(adminURL string) *Caddy {
 	return &Caddy{
 		adminURL: strings.TrimRight(adminURL, "/"),
@@ -30,6 +32,10 @@ func (c *Caddy) Enabled() bool {
 	return c != nil && c.adminURL != ""
 }
 
+// EnsureRoute performs an idempotent full-config update: fetch current Caddy
+// JSON, remove Forge's previous route for this app, insert the new route first,
+// then POST /load. The mutex serializes these read-modify-write updates so two
+// deployments cannot clobber each other's proxy changes.
 func (c *Caddy) EnsureRoute(ctx context.Context, appName string, host string, dial string) error {
 	if !c.Enabled() {
 		return nil
@@ -69,6 +75,7 @@ func (c *Caddy) EnsureRoute(ctx context.Context, appName string, host string, di
 	return c.putConfig(ctx, cfg)
 }
 
+// DeleteRoute removes only the route owned by Forge for the given app name.
 func (c *Caddy) DeleteRoute(ctx context.Context, appName string) error {
 	if !c.Enabled() {
 		return nil
