@@ -17,7 +17,8 @@ from harness import Report, http, sh, uid_processes, wait_until
 
 CONTROL = "http://127.0.0.1:8080"
 ADMIN, WEBHOOK, AGENT, ROGUE = (secrets.token_hex(32) for _ in range(4))
-SECRET = "FAKE-" + secrets.token_hex(16)
+# Longer than what Go sends without chunks, with characters that JSON escapes.
+SECRET = "FAKE-" + secrets.token_hex(16) + "<&>\"\\\n" * 1500
 ADDRESS = sh("hostname -I").split()[0]
 MANIFEST = """name: smokeapp
 runtime: python3
@@ -94,8 +95,6 @@ environment = {
     "PATH": os.environ["PATH"], "HOME": "/srv/control", "FORGE_ADDR": "127.0.0.1:8080", "FORGE_DB_PATH": "/srv/control/forge.db",
     "FORGE_WORK_DIR": "/srv/control/work", "FORGE_BASE_DOMAIN": "forge.localhost", "FORGE_MASTER_KEY": base64.b64encode(secrets.token_bytes(32)).decode(),
     "FORGE_AGENTS_FILE": "/etc/forge/agents.json", "FORGE_ADMIN_TOKEN": ADMIN, "FORGE_GITHUB_WEBHOOK_SECRET": WEBHOOK,
-    # Shorter than the online window: the agent sends no heartbeat while it waits for a task.
-    "FORGE_TASK_POLL_TIMEOUT": "2s",
     "FORGE_ALLOWED_REPOS": "local/smokeapp,local/evil", "FORGE_ALLOWED_BRANCHES": "main", "FORGE_ALLOW_LOCAL_REPOS": "true",
 }
 log = open("/srv/control.log", "w")

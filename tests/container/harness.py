@@ -60,6 +60,8 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/hog":
             block = [bytearray(1 << 20) for _ in range(512)]
             body = {"blocks": len(block)}
+        elif url.path == "/slow":
+            time.sleep(3)
         elif url.path == "/burn":
             deadline = time.time() + 2
             while time.time() < deadline:
@@ -105,6 +107,9 @@ class ControlPlane:
     def __init__(self):
         self.queue, self.done, self.events, self.next_id = [], {}, [], 0
         self.lock = threading.Lock()
+        # Faults a test can switch on.
+        self.poll_seconds, self.failing_reports, self.heartbeat_status, self.slow_heartbeat = 0, 0, 200, False
+        self.heartbeats, self.registrations, self.reports = [], 0, []
         self.accept_events = threading.Event()
         self.accept_events.set()
         outer = self
@@ -120,9 +125,14 @@ class ControlPlane:
                 self.wfile.write(body)
 
             def do_GET(self):
+                deadline = time.time() + outer.poll_seconds
+                while not outer.queue and time.time() < deadline:
+                    time.sleep(0.02)
                 with outer.lock:
                     task = outer.queue.pop(0) if outer.queue else None
-                if task:
+                if isinstance(task, bytes):
+                    self.wfile.write(task)
+                elif task:
                     self.reply(200, json.dumps(task).encode())
                 else:
                     self.reply(204)
@@ -134,13 +144,35 @@ class ControlPlane:
                     outer.accept_events.wait()
                     outer.events.append((int(parts[4]), body.get("message", "")))
                 elif self.path.endswith("/complete"):
+                    outer.reports.append(int(parts[4]))
+                    if outer.failing_reports > 0:
+                        outer.failing_reports -= 1
+                        return self.reply(503, b"{}")
                     outer.done[int(parts[4])] = body
+                elif self.path.endswith("/register"):
+                    outer.registrations += 1
+                    outer.heartbeat_status = 200
+                elif self.path.endswith("/heartbeat"):
+                    outer.heartbeats.append((time.time(), body.get("task_id", 0)))
+                    if outer.slow_heartbeat:
+                        outer.slow_heartbeat = False
+                        return self.trickle()
+                    return self.reply(outer.heartbeat_status, b"{}")
                 self.reply(200, b"{}")
+
+            def trickle(self):
+                """Sends one byte at a time, which no timeout for a single read would notice."""
+                try:
+                    for _ in range(60):
+                        self.wfile.write(b"H")
+                        time.sleep(0.5)
+                except OSError:
+                    pass
 
         threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", 8080), Handler).serve_forever, daemon=True).start()
 
-    def submit(self, kind, app, deployment, **overrides):
-        """Queues one task and returns its id."""
+    def task(self, kind, app, deployment, **overrides):
+        """Builds one task with a new id."""
         self.next_id += 1
         task = {
             "id": self.next_id,
@@ -157,12 +189,21 @@ class ControlPlane:
             "run_command": "exec python3 app.py" if kind == "run" else "",
             "port": 21000 + deployment,
             "resources": {"memory": "64M", "memory_bytes": 64 << 20, "cpu": 0.2},
-            "health": {"path": "/health", "interval": "1s", "timeout": "1s", "retries": 10},
+            "health": {"path": "/health", "interval_ms": 1000, "timeout_ms": 1000, "retries": 10},
             "env": {"APP_SECRET": "FAKE-secret-%s" % app},
         }
         task.update(overrides)
+        return task
+
+    def send(self, item):
+        """Queues a task, or bytes that are sent as they are instead of a response."""
         with self.lock:
-            self.queue.append(task)
+            self.queue.append(item)
+
+    def submit(self, kind, app, deployment, **overrides):
+        """Queues one task and returns its id."""
+        task = self.task(kind, app, deployment, **overrides)
+        self.send(task)
         return task["id"]
 
     def wait(self, task_id, timeout=25):
