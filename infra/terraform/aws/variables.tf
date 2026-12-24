@@ -10,7 +10,7 @@ variable "base_domain" {
 }
 
 variable "admin_cidr" {
-  description = "CIDR allowed to SSH and reach admin UIs such as Prometheus and Grafana."
+  description = "CIDR allowed to SSH and reach Grafana."
   type        = string
 
   validation {
@@ -82,6 +82,12 @@ variable "root_volume_size_gb" {
   description = "Root EBS volume size for each instance."
   type        = number
   default     = 30
+}
+
+variable "data_volume_size_gb" {
+  description = "Size of the EBS volume that holds the database."
+  type        = number
+  default     = 10
 }
 
 variable "manage_route53" {

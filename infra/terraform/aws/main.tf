@@ -44,6 +44,9 @@ locals {
   ssh_private_key              = var.ssh_private_key_path != "" ? var.ssh_private_key_path : trimsuffix(var.ssh_public_key_path, ".pub")
   vpc_flow_logs_log_group_name = "/forge/vpc-flow-logs"
 
+  # Nitro instances name NVMe disks in any order; this link always points at the data volume.
+  data_device = "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${replace(aws_ebs_volume.data.id, "-", "")}"
+
   common_tags = {
     Project = "Forge"
   }
@@ -317,22 +320,6 @@ resource "aws_security_group" "control_plane" {
   }
 
   ingress {
-    description = "Prometheus from admin network"
-    from_port   = 9090
-    to_port     = 9090
-    protocol    = "tcp"
-    cidr_blocks = [var.admin_cidr]
-  }
-
-  ingress {
-    description = "Alertmanager from admin network"
-    from_port   = 9093
-    to_port     = 9093
-    protocol    = "tcp"
-    cidr_blocks = [var.admin_cidr]
-  }
-
-  ingress {
     description = "Grafana from admin network"
     from_port   = 3000
     to_port     = 3000
@@ -428,6 +415,46 @@ resource "aws_instance" "control_plane" {
     Name = "forge-control-plane"
     Role = "control-plane"
   })
+
+  # The newest image changes every few weeks and would replace the machine. Update the system in place instead.
+  lifecycle {
+    prevent_destroy = true
+    ignore_changes  = [ami]
+  }
+}
+
+# The database lives on its own volume, so it outlives the control-plane machine.
+resource "aws_ebs_volume" "data" {
+  availability_zone = aws_subnet.public.availability_zone
+  size              = var.data_volume_size_gb
+  type              = "gp3"
+  encrypted         = true
+
+  tags = merge(local.common_tags, {
+    Name = "forge-data"
+  })
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "aws_volume_attachment" "data" {
+  device_name = "/dev/sdf"
+  volume_id   = aws_ebs_volume.data.id
+  instance_id = aws_instance.control_plane.id
+}
+
+# DNS records, the webhook URL and the pinned SSH host key all depend on this address.
+resource "aws_eip" "control_plane" {
+  domain   = "vpc"
+  instance = aws_instance.control_plane.id
+
+  tags = merge(local.common_tags, {
+    Name = "forge-control-plane"
+  })
+
+  depends_on = [aws_internet_gateway.forge]
 }
 
 resource "aws_instance" "worker" {
@@ -456,6 +483,11 @@ resource "aws_instance" "worker" {
     Name = "forge-worker-1"
     Role = "worker"
   })
+
+  # The newest image changes every few weeks and would replace the machine. Update the system in place instead.
+  lifecycle {
+    ignore_changes = [ami]
+  }
 }
 
 resource "aws_route53_record" "root_a" {
@@ -464,7 +496,7 @@ resource "aws_route53_record" "root_a" {
   name    = var.base_domain
   type    = "A"
   ttl     = 300
-  records = [aws_instance.control_plane.public_ip]
+  records = [aws_eip.control_plane.public_ip]
 }
 
 resource "aws_route53_record" "wildcard_a" {
@@ -475,18 +507,19 @@ resource "aws_route53_record" "wildcard_a" {
   name    = "*.${var.base_domain}"
   type    = "A"
   ttl     = 300
-  records = [aws_instance.control_plane.public_ip]
+  records = [aws_eip.control_plane.public_ip]
 }
 
 resource "local_file" "ansible_inventory" {
   filename = "${path.module}/../../ansible/inventory.ini"
   content = templatefile("${path.module}/inventory.tpl", {
-    control_plane_public_ip  = aws_instance.control_plane.public_ip
+    control_plane_public_ip  = aws_eip.control_plane.public_ip
     control_plane_private_ip = aws_instance.control_plane.private_ip
     worker_public_ip         = aws_instance.worker.public_ip
     worker_private_ip        = aws_instance.worker.private_ip
     base_domain              = var.base_domain
     ssh_private_key_path     = local.ssh_private_key
+    data_device              = local.data_device
   })
   file_permission = "0644"
 }

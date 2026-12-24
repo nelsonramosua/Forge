@@ -1,5 +1,5 @@
 output "control_plane_public_ip" {
-  value = aws_instance.control_plane.public_ip
+  value = aws_eip.control_plane.public_ip
 }
 
 output "control_plane_private_ip" {
@@ -20,8 +20,13 @@ output "ansible_inventory" {
 
 output "manual_dns_records" {
   value = {
-    base_domain     = "${var.base_domain} A ${aws_instance.control_plane.public_ip}"
-    wildcard_domain = "*.${var.base_domain} A ${aws_instance.control_plane.public_ip}"
+    base_domain     = "${var.base_domain} A ${aws_eip.control_plane.public_ip}"
+    wildcard_domain = "*.${var.base_domain} A ${aws_eip.control_plane.public_ip}"
     route53_managed = var.manage_route53 && var.route53_zone_id != ""
   }
+}
+
+output "data_device" {
+  description = "Disk of the database, for FORGE_DATA_DEVICE in the deploy workflow."
+  value       = local.data_device
 }
