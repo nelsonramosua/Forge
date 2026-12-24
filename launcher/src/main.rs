@@ -137,6 +137,10 @@ fn wait(apps: &mut Apps, control: Option<(&OwnedFd, &SignalFd)>, timeout: PollTi
 }
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("forge-launcher {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
