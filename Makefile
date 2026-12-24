@@ -19,11 +19,11 @@ bin:
 
 bin/forge-control-plane: go.mod control-plane/cmd/forge-control-plane/main.go $(shell find control-plane -name '*.go')
 	mkdir -p bin
-	$(GO) build -o $@ ./control-plane/cmd/forge-control-plane
+	$(GO) build -trimpath -o $@ ./control-plane/cmd/forge-control-plane
 
 bin/forge-exporter: go.mod cmd/forge-exporter/main.go
 	mkdir -p bin
-	$(GO) build -o $@ ./cmd/forge-exporter
+	$(GO) build -trimpath -o $@ ./cmd/forge-exporter
 
 bin/forge-agent: agent/src/forge_agent.c agent/src/json_parser.c agent/src/json_parser.h
 	mkdir -p bin

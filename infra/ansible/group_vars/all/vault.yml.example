@@ -12,4 +12,6 @@ vault_cloudflare_api_token: "replace-with-cloudflare-api-token"
 #   - YOUR_GITHUB_USER/YOUR_REPO
 forge_allowed_repos:
   - YOUR_GITHUB_USER/YOUR_REPO
+# Receives Alertmanager's webhook JSON. To deploy without alerts, remove it and set forge_alerts_disabled: true.
+vault_forge_alert_webhook_url: "https://alerts.example.com/forge"
 vault_grafana_admin_password: "replace-with-strong-password"

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Writes a checked copy of the database to FORGE_BACKUP_DIR and removes copies older than FORGE_BACKUP_DAYS. A file gets its final name only when it is complete.
+set -euo pipefail
+umask 077
+
+db="${FORGE_DB_PATH:?}"
+dir="${FORGE_BACKUP_DIR:?}"
+
+# sqlite3 would create a missing database and back up an empty one.
+if [[ ! -s "${db}" ]]; then
+  echo "forge-backup: no database at ${db}" >&2
+  exit 1
+fi
+
+work="$(mktemp -d "${dir}/.new.XXXXXX")"
+trap 'rm -rf "${work}"' EXIT
+
+sqlite3 -bail "${db}" ".timeout 60000" ".backup '${work}/copy.db'"
+result="$(sqlite3 -bail "${work}/copy.db" "PRAGMA integrity_check; SELECT COUNT(*) > 0 FROM sqlite_master WHERE name = 'deployments';")"
+if [[ "${result}" != $'ok\n1' ]]; then
+  echo "forge-backup: the copy is damaged: ${result}" >&2
+  exit 1
+fi
+gzip "${work}/copy.db"
+name="forge-$(date -u +%Y%m%dT%H%M%SZ).db.gz"
+sync "${work}/copy.db.gz"
+mv "${work}/copy.db.gz" "${dir}/${name}"
+find "${dir}" -maxdepth 1 -name 'forge-*.db.gz' -mtime "+${FORGE_BACKUP_DAYS:-14}" -delete
+echo "forge-backup: wrote ${dir}/${name}"

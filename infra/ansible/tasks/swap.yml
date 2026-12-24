@@ -1,0 +1,29 @@
+- name: Create swapfile when no swap is active
+  ansible.builtin.command:
+    cmd: fallocate -l 1G /swapfile
+    creates: /swapfile
+  register: forge_swapfile
+
+- name: Secure swapfile permissions
+  ansible.builtin.file:
+    path: /swapfile
+    owner: root
+    group: root
+    mode: "0600"
+
+- name: Format swapfile # noqa: no-handler
+  ansible.builtin.command:
+    cmd: mkswap /swapfile
+  changed_when: true
+  when: forge_swapfile is changed
+
+- name: Enable swapfile
+  ansible.builtin.command:
+    cmd: swapon /swapfile
+  changed_when: true
+
+- name: Persist swapfile
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    line: /swapfile none swap sw 0 0
+    state: present

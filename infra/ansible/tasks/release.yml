@@ -1,0 +1,87 @@
+# Builds forge_component from the last local commit.
+- name: Read the commit to deploy
+  ansible.builtin.command:
+    cmd: git rev-parse HEAD
+    chdir: "{{ playbook_dir }}"
+  delegate_to: localhost
+  become: false
+  register: forge_commit
+  changed_when: false
+  check_mode: false
+
+- name: Read the commit of the last build
+  ansible.builtin.command:
+    cmd: "cat {{ forge_source_dir }}/.built"
+  register: forge_built
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Build the release
+  when: forge_built.stdout | default('') != forge_commit.stdout
+  block:
+    - name: Create a private file for the source archive
+      ansible.builtin.tempfile:
+        prefix: forge-src.
+        suffix: .tar.gz
+      delegate_to: localhost
+      become: false
+      register: forge_archive
+      check_mode: false
+
+    # Only committed files leave this machine: no vault, Terraform state or other local file.
+    - name: Archive the commit # noqa: command-instead-of-module
+      ansible.builtin.command:
+        cmd: "git archive --format=tar.gz --output={{ forge_archive.path }} {{ forge_commit.stdout }}"
+        chdir: "{{ playbook_dir }}/../.."
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      check_mode: false
+
+    - name: Remove the source of the previous release
+      ansible.builtin.file:
+        path: "{{ forge_source_dir }}"
+        state: absent
+
+    - name: Create the source directory
+      ansible.builtin.file:
+        path: "{{ forge_source_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Unpack the source
+      ansible.builtin.unarchive:
+        src: "{{ forge_archive.path }}"
+        dest: "{{ forge_source_dir }}"
+        owner: root
+        group: root
+
+    - name: Build the binaries
+      ansible.builtin.command:
+        cmd: "make build-{{ forge_component }}"
+        chdir: "{{ forge_source_dir }}"
+      environment:
+        GOTOOLCHAIN: local
+        PATH: "{{ forge_go_root }}/bin:{{ forge_rust_root }}/bin:{{ ansible_env.PATH }}"
+      changed_when: true
+
+    - name: Remember the commit of this build
+      ansible.builtin.copy:
+        content: "{{ forge_commit.stdout }}"
+        dest: "{{ forge_source_dir }}/.built"
+        owner: root
+        group: root
+        mode: "0600"
+  always:
+    - name: Remove the source archive
+      ansible.builtin.file:
+        path: "{{ forge_archive.path }}"
+        state: absent
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      check_mode: false
+      when: forge_archive.path is defined

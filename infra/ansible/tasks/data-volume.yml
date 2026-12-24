@@ -1,0 +1,37 @@
+- name: Check that the disk of the database is chosen
+  ansible.builtin.assert:
+    that: forge_data_device | default('') | length > 0
+    fail_msg: "Set forge_data_device to the output data_device of Terraform, or to none to keep the database on the root disk."
+
+- name: Mount the data volume
+  when: forge_data_device != 'none'
+  block:
+    - name: Wait for the data volume
+      ansible.builtin.wait_for:
+        path: "{{ forge_data_device }}"
+        timeout: 60
+
+    - name: Look for a database on the root disk
+      ansible.builtin.stat:
+        path: /var/lib/forge/forge.db
+      register: forge_root_database
+
+    - name: Refuse to hide a database under the mount
+      ansible.builtin.assert:
+        that: not forge_root_database.stat.exists or ansible_mounts | selectattr('mount', 'equalto', '/var/lib/forge') | length > 0
+        fail_msg: "/var/lib/forge/forge.db is on the root disk. Move it to {{ forge_data_device }} first."
+
+    # An existing filesystem is left alone.
+    - name: Format a new data volume
+      community.general.filesystem:
+        dev: "{{ forge_data_device }}"
+        fstype: ext4
+
+    # The machine still boots without the volume, but the control plane does not start then: its unit needs the mount.
+    - name: Mount the volume at the data directory
+      ansible.posix.mount:
+        src: "{{ forge_data_device }}"
+        path: /var/lib/forge
+        fstype: ext4
+        opts: defaults,nofail
+        state: mounted
