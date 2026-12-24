@@ -801,7 +801,8 @@ static json_value_t *launcher_call(const struct agent_config *cfg, const char *r
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
     snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", cfg->launcher_socket);
-    struct timeval timeout = {.tv_sec = 60, .tv_usec = 0};
+    /* Longer than the launcher needs to remove the largest tree it accepts. */
+    struct timeval timeout = {.tv_sec = 600, .tv_usec = 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
     if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
@@ -1346,8 +1347,16 @@ static int run_build_task(const struct agent_config *cfg, const struct task *tas
         complete_task(cfg, task->id, task->request_id, "failed", "task has no commit sha", 0, 0);
         return 1;
     }
-    if (!launcher_simple(cfg, task, "prepare", NULL, error, sizeof(error))) {
+    json_value_t *prepared = launcher_operation(cfg, task, "prepare", NULL, error, sizeof(error));
+    if (!prepared) {
         complete_task(cfg, task->id, task->request_id, "failed", error, 0, 0);
+        return 1;
+    }
+    char path[sizeof(task->workdir)] = "";
+    json_value_as_string(json_object_get(prepared, "path"), path, sizeof(path));
+    json_value_free(prepared);
+    if (strcmp(path, task->workdir) != 0) {
+        complete_task(cfg, task->id, task->request_id, "failed", "control plane and launcher use different app roots", 0, 0);
         return 1;
     }
     char src[768];
@@ -1417,13 +1426,9 @@ static bool health_check_once(int port, const char *path) {
 static int run_app_task(const struct agent_config *cfg, const struct task *task) {
     char error[320] = "health checks failed";
     long pid = launcher_run(cfg, task, error, sizeof(error));
-    if (pid < 0) {
-        complete_task(cfg, task->id, task->request_id, "failed", error, 0, task->port);
-        return 1;
-    }
     int interval = duration_seconds(task->health_interval, 10);
     int retries = task->health_retries > 0 ? task->health_retries : 3;
-    for (int i = 0; i < retries; i++) {
+    for (int i = 0; pid > 0 && i < retries; i++) {
         sleep((unsigned int)interval);
         if (!launcher_app_running(cfg, task, error, sizeof(error))) {
             break;
@@ -1434,13 +1439,13 @@ static int run_app_task(const struct agent_config *cfg, const struct task *task)
             return 0;
         }
     }
-    /* `stop` discards buffered output, which is what explains the failure. */
+    /* Also after a failed start: without an answer the app may be running. `stop` discards buffered output, which is what explains the failure. */
     forward_app_logs(cfg, 64);
     char stop_error[320];
     if (!launcher_simple(cfg, task, "stop", NULL, stop_error, sizeof(stop_error))) {
         post_event(cfg, task->id, task->request_id, "error", stop_error);
     }
-    complete_task(cfg, task->id, task->request_id, "failed", error, pid, task->port);
+    complete_task(cfg, task->id, task->request_id, "failed", error, pid > 0 ? pid : 0, task->port);
     return 1;
 }
 
