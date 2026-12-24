@@ -385,7 +385,7 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_CONTROL_PLANE_URL` | — | `http://127.0.0.1:8080` | Agent: control plane URL |
 | `FORGE_AGENT_ID` | — | hostname | Agent: stable worker ID |
 | `FORGE_AGENT_ADDRESS` | — | auto-detected | Agent: address Caddy uses to reach app ports |
-| `FORGE_AGENT_APP_ROOT` | — | `/var/lib/forge-apps` | Control plane, agent and launcher: deployment trees; every parent must be writable only by root |
+| `FORGE_AGENT_APP_ROOT` | — | `/var/lib/forge-apps` | Control plane, agent and launcher: deployment trees; every parent must be writable only by root, and both worker units need a matching `ReadWritePaths` |
 | `FORGE_LAUNCHER_SOCKET` | — | `/run/forge-launcher/launcher.sock` | Agent and launcher: Unix socket |
 | `FORGE_AGENT_USER` | — | `forge` | Launcher: the only user allowed to connect |
 | `FORGE_RUNNER_PATH` | — | `./bin/forge-build-runner` | Agent: path to build runner binary |

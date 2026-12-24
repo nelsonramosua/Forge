@@ -31,6 +31,7 @@ Apps run as children of `forge-agent` with its UID, namespaces and environment. 
 
 - `prepare` stops anything left from that deployment, deletes its tree and creates a new one, so a retry never reuses a tree. The agent then clones, checks out and calls `handoff` after the last build command. `succeeded` is reported only after `handoff`.
 - `handoff` walks by directory descriptor without following symlinks. It checks **before any `chown`** that all hard links of a file are inside `src` and `home` and refuses otherwise: a link to an outside file did change that file's owner in the prototype **[M]**.
+- `prepare`, `handoff` and removal run in a helper process, so a huge or hostile tree cannot stall or crash the launcher. Trees deeper than 200 directories or with more than 2 million entries are refused; removal works at any depth **[M]**.
 - `run` compares the requested SHA with `revision` and fails if it is missing or different. This proves which commit was checked out, not that the build left the sources unmodified.
 - `stop` deletes the tree after the processes are gone. Rollback already creates a new deployment and rebuilds **[I]**.
 
@@ -39,7 +40,7 @@ Each child gets an explicit allowlist: git (`PATH`, `LANG`, `HOME`, askpass vari
 
 ### Isolation of an app
 - Own PID, mount, IPC and UTS namespaces; no capabilities, `no_new_privs`, empty supplementary groups. No user namespace: distinct host UIDs already separate the apps.
-- New `/proc`, private `/tmp`, read-only system, and only its own directory visible under `apps/` **[M]**.
+- New `/proc` and message queues, private `/tmp` and `/dev/shm`, own session keyring, read-only system, and only its own directory visible under `apps/` **[M]**.
 - Cgroup per app: `memory.max`, `memory.swap.max=0`, `memory.oom.group=1`, `cpu.max`, `pids.max=512`. Without the swap limit an app would spill into the workers' swapfile. An app over its limit was killed while the other kept running, throttled at `20000 100000` **[M]**.
 - **Network namespace: deferred.** Agent and control plane probe the app on its host port; a private namespace needs forwarding first. Apps therefore share loopback and abstract sockets and can reach each other's ports.
 - **Metadata:** app cgroups live in the launcher unit's delegated subtree, so its `IPAddressDeny` covers them. The endpoint answered outside the unit and not from an app **[M]**.
@@ -59,7 +60,7 @@ Six capabilities. Removing any one broke the step shown **[M]**:
 | `SYS_ADMIN` | namespaces and mounts |
 | `SETUID`, `SETGID` | switching to the app UID |
 | `SETPCAP` | dropping the bounding set |
-| `CHOWN` | `prepare` and `handoff` |
+| `CHOWN` | `prepare`, `handoff`, and taking over directories before deleting them |
 | `DAC_OVERRIDE` | deleting trees owned by app UIDs |
 
 `CAP_KILL` is not needed, because `cgroup.kill` works without it **[M]**. `SYS_ADMIN` is powerful, so the launcher is trusted code: small, no network, and all input treated as hostile.
