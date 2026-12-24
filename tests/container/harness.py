@@ -262,15 +262,22 @@ def wait_until(condition, timeout=10):
 
 def make_repo(app, files=None):
     """Creates the local git repository of a test app, with optional extra files."""
+    os.makedirs("%s/%s" % (REPOS, app))
+    sh("git init -q -b main %s/%s" % (REPOS, app), check=True)
+    commit(app, {"app.py": APP_SOURCE, **(files or {})})
+
+
+def commit(app, files):
+    """Commits files to a test repository and returns the commit, which COMMITS also keeps."""
     path = "%s/%s" % (REPOS, app)
-    os.makedirs(path)
-    for name, content in {"app.py": APP_SOURCE, **(files or {})}.items():
+    for name, content in files.items():
         with open("%s/%s" % (path, name), "w") as handle:
             handle.write(content)
-    identity = "-c user.name=Forge -c user.email=forge@example.test"
-    sh("cd %s && git init -q -b main && git add . && git %s commit -qm test" % (path, identity), check=True)
-    COMMITS[app] = sh("git -C %s rev-parse HEAD" % path, check=True)
+    git = "git -c safe.directory='*' -c user.name=Forge -c user.email=forge@example.test -C %s " % path
+    sh(git + "add . && " + git + "commit -qm test", check=True)
+    COMMITS[app] = sh(git + "rev-parse HEAD", check=True)
     sh("chown -R forge:forge %s" % REPOS, check=True)
+    return COMMITS[app]
 
 
 def serve_metadata():
