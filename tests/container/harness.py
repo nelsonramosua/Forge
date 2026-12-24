@@ -9,13 +9,13 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 STAGE = "/forge-test"
-APPS = "/var/lib/forge-agent/apps"
+APPS = "/var/lib/forge-apps"
 REPOS = "/srv/repos"
 METADATA = "169.254.169.254"
 COMMITS = {}
 
 APP_SOURCE = r'''
-import json, os, sys, urllib.request
+import json, os, sys, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -60,6 +60,10 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/hog":
             block = [bytearray(1 << 20) for _ in range(512)]
             body = {"blocks": len(block)}
+        elif url.path == "/burn":
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                pass
         elif url.path == "/log":
             sys.stdout.write(("x" * 1023 + "\n") * int(query["kib"]))
             sys.stdout.flush()
@@ -101,6 +105,8 @@ class ControlPlane:
     def __init__(self):
         self.queue, self.done, self.events, self.next_id = [], {}, [], 0
         self.lock = threading.Lock()
+        self.accept_events = threading.Event()
+        self.accept_events.set()
         outer = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -125,6 +131,7 @@ class ControlPlane:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
                 parts = self.path.split("/")
                 if self.path.endswith("/events"):
+                    outer.accept_events.wait()
                     outer.events.append((int(parts[4]), body.get("message", "")))
                 elif self.path.endswith("/complete"):
                     outer.done[int(parts[4])] = body
@@ -199,12 +206,26 @@ def app_pid(app, deployment):
     return 0
 
 
-def make_repo(app):
-    """Creates the local git repository of a test app."""
+def uid_processes(deployment):
+    """Returns the host PIDs that run under a deployment's UID."""
+    return sh("pgrep -u %d" % (1_000_000_000 + deployment)).split()
+
+
+def wait_until(condition, timeout=10):
+    """Polls a condition and returns its last value."""
+    deadline = time.time() + timeout
+    while not condition() and time.time() < deadline:
+        time.sleep(0.05)
+    return condition()
+
+
+def make_repo(app, files=None):
+    """Creates the local git repository of a test app, with optional extra files."""
     path = "%s/%s" % (REPOS, app)
     os.makedirs(path)
-    with open(path + "/app.py", "w") as handle:
-        handle.write(APP_SOURCE)
+    for name, content in {"app.py": APP_SOURCE, **(files or {})}.items():
+        with open("%s/%s" % (path, name), "w") as handle:
+            handle.write(content)
     identity = "-c user.name=Forge -c user.email=forge@example.test"
     sh("cd %s && git init -q -b main && git add . && git %s commit -qm test" % (path, identity), check=True)
     COMMITS[app] = sh("git -C %s rev-parse HEAD" % path, check=True)
@@ -233,14 +254,10 @@ def install():
     sh("cp %s/units/*.service /etc/systemd/system/" % STAGE, check=True)
     os.makedirs(REPOS, exist_ok=True)
     os.makedirs("/etc/forge", exist_ok=True)
-    if os.path.exists("/etc/systemd/system/forge-launcher.service"):
-        sh("install -d -m 0755 %s" % APPS, check=True)
-    else:
-        sh("install -d -o forge -g forge %s" % APPS, check=True)
     with open("/etc/forge/agent.env", "w") as handle:
         handle.write(
             "FORGE_AGENT_TOKEN=FAKE-agent-token\nFORGE_AGENT_ID=test\nFORGE_AGENT_ADDRESS=127.0.0.1\n"
-            "FORGE_REQUIRE_ISOLATION=true\nFORGE_AGENT_POLL_SECONDS=1\n"
+            "FORGE_AGENT_POLL_SECONDS=1\n"
         )
     os.makedirs("/etc/systemd/system/forge-agent.service.d", exist_ok=True)
     with open("/etc/systemd/system/forge-agent.service.d/test.conf", "w") as handle:
@@ -248,10 +265,22 @@ def install():
     sh("systemctl daemon-reload", check=True)
 
 
+def override(unit, name, lines):
+    """Adds a drop-in to a unit; call `restore` to remove it."""
+    os.makedirs("/etc/systemd/system/%s.service.d" % unit, exist_ok=True)
+    with open("/etc/systemd/system/%s.service.d/%s.conf" % (unit, name), "w") as handle:
+        handle.write("[Service]\n%s\n" % lines)
+    sh("systemctl daemon-reload", check=True)
+
+
+def restore(unit, name):
+    """Removes a drop-in."""
+    os.remove("/etc/systemd/system/%s.service.d/%s.conf" % (unit, name))
+    sh("systemctl daemon-reload", check=True)
+
+
 def start():
-    """Starts the launcher, when it exists, and the agent."""
-    if os.path.exists("/etc/systemd/system/forge-launcher.service"):
-        sh("systemctl start forge-launcher", check=True)
+    """Starts the agent, which pulls in the launcher."""
     sh("systemctl start forge-agent", check=True)
 
 
