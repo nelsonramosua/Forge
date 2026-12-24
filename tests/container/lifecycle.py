@@ -79,7 +79,7 @@ elapsed = time.time() - started
 healthy = http(21001) is not None
 control.accept_events.set()
 report.check("4 MiB of logs do not block an app while the control plane hangs", answered is not None and healthy, "%.1fs" % elapsed)
-report.check("dropped output is reported", wait_until(lambda: any("bytes of app output were dropped" in m for _, m in control.events), 40))
+report.check("dropped output is reported", wait_until(lambda: any("bytes of output were dropped" in m for _, m in control.events), 40))
 
 sh("systemctl restart forge-agent", check=True)
 report.check("alpha survives an agent restart", app_pid("alpha", 1) == alpha and http(21001) is not None)

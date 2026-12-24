@@ -39,18 +39,20 @@ report.check("alpha starts", control.run("run", "alpha", 1, run_command=TICKER).
 launcher, usage = main_pid("forge-launcher"), launcher_usage()
 
 built = control.run("build", "beta", 2, build_commands=["mkdir cache && touch cache/f && chmod 1755 cache && ln -s %s link && ln -s .. up" % VICTIM])
-report.check("a tree with a sticky directory and symlinks is accepted", built.get("status") == "succeeded", built.get("message", "timeout"))
+report.check("a build with a sticky directory and symlinks succeeds", built.get("status") == "succeeded", built.get("message", "timeout"))
 report.check("the target of a symlink keeps its owner", sh("stat -c %%U %s" % VICTIM) == "forge")
 stopped = control.stop("beta", 2)
 report.check("a sticky directory can be removed", stopped.get("status") == "succeeded" and not os.path.exists(APPS + "/beta"), stopped.get("message", "timeout"))
 report.check("the target of a symlink is not removed", os.path.exists(VICTIM))
 
-deep = control.run("build", "beta", 3, timeout=90, build_commands=["python3 -c 'import os; [(os.mkdir(\"d\"), os.chdir(\"d\")) for _ in range(%d)]' && echo MADE" % NESTING])
-report.check("a deeply nested tree is refused", "nested too deeply" in deep.get("message", ""), deep.get("message", "timeout"))
-report.check("it was removed", not os.path.exists(APPS + "/beta/3"))
+BIG = {"resources": {"memory_bytes": 512 << 20, "cpu": 2}}
+deep = control.run("build", "beta", 3, timeout=90, build_commands=["python3 -c 'import os; [(os.mkdir(\"d\"), os.chdir(\"d\")) for _ in range(%d)]'" % NESTING], **BIG)
+report.check("a build can nest directories deeply", deep.get("status") == "succeeded", deep.get("message", "timeout"))
+stopped = control.stop("beta", 3)
+report.check("the result can be removed", stopped.get("status") == "succeeded" and not os.path.exists(APPS + "/beta"), stopped.get("message", "timeout"))
 
 first = time.time()
-large = control.run("build", "beta", 4, timeout=90, build_commands=["python3 -c 'for i in range(%d): open(\"f%%d\" %% i, \"w\").close()'" % FILES])
+large = control.run("build", "beta", 4, timeout=90, build_commands=["python3 -c 'for i in range(%d): open(\"f%%d\" %% i, \"w\").close()'" % FILES], **BIG)
 report.check("a large tree is accepted", large.get("status") == "succeeded", large.get("message", "timeout"))
 control.stop("beta", 4)
 wait_until(lambda: ticks()[-1] > time.time() - 1)

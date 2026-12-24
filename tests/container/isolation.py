@@ -6,7 +6,8 @@ import sys
 import harness
 from harness import APPS, Report, app_pid, http, main_pid, sh
 
-HOOK_LOG = "/var/lib/forge-agent/hook.log"
+AGENT_HOME = "/var/lib/forge-agent"
+HOOK_LOG = AGENT_HOME + "/hook.log"
 HOOK = (
     "printf '#!/bin/sh\\necho \"%s token=${FORGE_AGENT_TOKEN:+visible} userns=$(readlink /proc/self/ns/user)\" >> "
     + HOOK_LOG
@@ -34,6 +35,7 @@ agent = main_pid("forge-agent")
 build = control.submit("build", "alpha", 1, build_commands=[
     "echo build-token=${FORGE_AGENT_TOKEN:+visible}",
     "head -c1 /proc/%d/environ >/dev/null 2>&1 && echo environ=readable || echo environ=denied" % agent,
+    "id -u; touch %s/planted 2>/dev/null && echo agent-home=writable || echo agent-home=denied" % AGENT_HOME,
     "for fd in /proc/self/fd/*; do echo fd=$(basename $fd):$(readlink $fd); done",
     HOOK % ("planted", ".git/hooks/post-checkout", ".git/hooks/post-checkout"),
 ])
@@ -42,18 +44,19 @@ log = control.log(build)
 report.check("build does not see the agent token", "build-token=\n" in log + "\n" and "build-token=visible" not in log)
 report.check("build cannot read the agent environ", "environ=denied" in log)
 inherited = [line for line in log.splitlines() if line.startswith("fd=") and "socket:" in line]
+report.check("build runs under the app's UID", "1000000001" in log.splitlines())
+report.check("build cannot write to the agent's home", "agent-home=denied" in log)
 report.check("build inherits no agent sockets", not inherited and "fd=1:" in log, " ".join(inherited))
 
 started = control.run("run", "alpha", 1)
 report.check("app alpha starts", started.get("status") == "succeeded", started.get("message", "timeout"))
 report.check("planted hook does not run on `run`", not hooks(), "; ".join(hooks()))
 
-control.run("build", "beta", 2, build_commands=[
-    # The agent's home is writable for builds, so this is where a careless git or shell would look.
-    "export HOME=/var/lib/forge-agent; mkdir -p ~/evil; " + HOOK % ("global", "~/evil/post-checkout", "~/evil/post-checkout")
-    + "; git config --global core.hooksPath ~/evil; echo 'echo PROFILE-RAN' > ~/.profile",
-])
-report.check("control: the config was planted", "hooksPath" in sh("cat /var/lib/forge-agent/.gitconfig") and "PROFILE-RAN" in sh("cat /var/lib/forge-agent/.profile"))
+# A build can no longer do this itself. It is planted here to prove that git and builds would ignore it.
+sh("cd %s && mkdir evil && %s && printf '[core]\\n\\thooksPath = %s/evil\\n' > .gitconfig && echo 'echo PROFILE-RAN' > .profile && chown -R forge:forge evil .gitconfig .profile"
+   % (AGENT_HOME, HOOK % ("global", "evil/post-checkout", "evil/post-checkout"), AGENT_HOME), check=True)
+report.check("control: git run as the agent would use the planted hook", sh("runuser -u forge -- env HOME=%s git config core.hooksPath" % AGENT_HOME) == AGENT_HOME + "/evil")
+control.run("build", "beta", 2)
 seen = len(hooks())
 started = control.run("run", "beta", 2)
 report.check("app beta starts", started.get("status") == "succeeded", started.get("message", "timeout"))

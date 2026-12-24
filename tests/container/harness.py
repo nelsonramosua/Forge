@@ -248,8 +248,8 @@ def serve_metadata():
     threading.Thread(target=ThreadingHTTPServer((METADATA, 80), Handler).serve_forever, daemon=True).start()
 
 
-def install():
-    """Installs the binaries and the real units, with one drop-in that exposes the local test repositories."""
+def install(settings=""):
+    """Installs the binaries and the real units, with one drop-in that exposes the local test repositories and optional extra agent settings."""
     sh("install -m 0755 %s/bin/* /usr/local/bin/" % STAGE, check=True)
     sh("cp %s/units/*.service /etc/systemd/system/" % STAGE, check=True)
     os.makedirs(REPOS, exist_ok=True)
@@ -257,7 +257,7 @@ def install():
     with open("/etc/forge/agent.env", "w") as handle:
         handle.write(
             "FORGE_AGENT_TOKEN=FAKE-agent-token\nFORGE_AGENT_ID=test\nFORGE_AGENT_ADDRESS=127.0.0.1\n"
-            "FORGE_AGENT_POLL_SECONDS=1\n"
+            "FORGE_AGENT_POLL_SECONDS=1\n" + settings
         )
     os.makedirs("/etc/systemd/system/forge-agent.service.d", exist_ok=True)
     with open("/etc/systemd/system/forge-agent.service.d/test.conf", "w") as handle:

@@ -43,10 +43,13 @@ report.check("a refused run leaves no tree", not os.path.exists(APPS + "/alpha/1
 
 build = control.submit("build", "alpha", 2, build_commands=['python3 -c "%s" || true' % CONNECT])
 control.wait(build)
-report.check("a build cannot use the launcher", "launcher=answered" not in control.log(build) and "uid" not in control.log(build), control.log(build).splitlines()[-1])
-report.check("the launcher saw and refused it", "client runs in another user namespace" in journal("forge-launcher"))
-as_forge = subprocess.run(["python3", "-c", CONNECT.replace('\\"', '"')], user="forge", group="forge", extra_groups=[], capture_output=True, text=True)
-report.check("control: the same client is served outside a build", "launcher=answered" in as_forge.stdout, as_forge.stdout.strip() or as_forge.stderr[-80:])
+report.check("a build cannot reach the launcher", "PermissionError" in control.log(build), control.log(build).splitlines()[-1])
+client = ["python3", "-c", CONNECT.replace('\\"', '"')]
+identity = dict(user="forge", group="forge", extra_groups=[], capture_output=True, text=True)
+as_forge = subprocess.run(client, **identity)
+report.check("control: the agent's user is served", "launcher=answered" in as_forge.stdout, as_forge.stdout.strip() or as_forge.stderr[-80:])
+namespaced = subprocess.run(["unshare", "--user"] + client, **identity)
+report.check("the same user in another user namespace is refused", "launcher=answered" not in namespaced.stdout and "client runs in another user namespace" in journal("forge-launcher"))
 app = control.submit("run", "alpha", 2, run_command='python3 -c "%s"; exec python3 app.py' % CONNECT)
 report.check("app starts", control.wait(app).get("status") == "succeeded")
 report.check("an app cannot reach the launcher", wait_until(lambda: "PermissionError" in control.log(app)), control.log(app).splitlines()[-1])
@@ -58,8 +61,9 @@ report.check("links from the build's cache into the project are fine", linked.ge
 # systemd 249 does not cover clone3 with RestrictNamespaces, so the call itself is refused.
 harness.override("forge-launcher", "broken", "SystemCallFilter=~clone3\nSystemCallErrorNumber=EPERM")
 sh("systemctl restart forge-launcher", check=True)
+fails("without namespaces a build fails", control.run("build", "alpha", 4, build_commands=["true"]), "namespaces")
 control.run("build", "alpha", 4)
-fails("without namespaces a deploy fails", control.run("run", "alpha", 4), "namespaces")
+fails("without namespaces a run fails", control.run("run", "alpha", 4), "namespaces")
 report.check("nothing was started", not uid_processes(4))
 
 for name, lines, expected in (
