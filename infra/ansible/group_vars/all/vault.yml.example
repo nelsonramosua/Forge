@@ -1,5 +1,7 @@
 vault_forge_master_key: "replace-with-32-byte-base64-key"
-vault_forge_agent_token: "replace-with-random-hex-token"
+# One token per worker, keyed by its inventory name.
+vault_forge_agent_tokens:
+  forge-worker-1: "replace-with-random-hex-token"
 vault_forge_admin_token: "replace-with-random-hex-token"
 vault_forge_github_webhook_secret: "replace-with-random-hex-secret"
 # Optional: required only when forge_caddy_dns_cloudflare_enabled=true.

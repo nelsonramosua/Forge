@@ -1,5 +1,12 @@
 ansible_python_interpreter: /usr/bin/python3
 
+# Upper limits for what one worker may offer. A worker with less reports its real capacity.
+# Set these per host in the inventory when workers differ.
+forge_agent_max_cpu: 4
+forge_agent_max_memory_bytes: 25769803776
+
+# With more than one worker, set forge_agent_admin_app: true on each host that may run the admin console, because that app holds the admin token.
+
 # Put deployment-specific values in an ignored file such as
 # infra/ansible/group_vars/all/main.local.yml.
 #

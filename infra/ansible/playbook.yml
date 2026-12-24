@@ -240,17 +240,32 @@
         that:
           - vault_forge_master_key is defined
           - vault_forge_master_key | length > 0
-          - vault_forge_agent_token is defined
-          - vault_forge_agent_token | length > 0
+          - vault_forge_agent_tokens is defined
+          - groups['workers'] | default([]) | length > 0
+          - groups['workers'] | default([]) | difference(vault_forge_agent_tokens.keys()) | length == 0
+          - vault_forge_agent_tokens.values() | map('length') | min >= 32
+          - vault_forge_agent_tokens.values() | unique | length == vault_forge_agent_tokens | length
           - vault_forge_admin_token is defined
           - vault_forge_admin_token | length > 0
           - vault_forge_github_webhook_secret is defined
           - vault_forge_github_webhook_secret | length > 0
           - forge_allowed_repos is defined
           - forge_allowed_repos | length > 0
-        fail_msg: "Forge control-plane secrets and forge_allowed_repos must be configured before deployment."
+        fail_msg: >-
+          Forge control-plane secrets, forge_allowed_repos and one distinct token per worker
+          in vault_forge_agent_tokens must be configured before deployment.
         success_msg: "Forge control-plane required configuration is present."
       no_log: true
+
+    - name: Install the agent registry
+      ansible.builtin.template:
+        src: agents.json.j2
+        dest: /etc/forge/agents.json
+        owner: root
+        group: "{{ forge_user }}"
+        mode: "0640"
+      no_log: true
+      notify: Restart forge-control-plane
 
     - name: Install control-plane environment file
       ansible.builtin.template:
@@ -421,7 +436,6 @@
     forge_go_version: "1.26.2"
     forge_go_root: /usr/local/go
     forge_control_plane_url: "{{ hostvars[inventory_hostname].forge_control_plane_url }}"
-    forge_agent_address: "{{ hostvars[inventory_hostname].forge_agent_address }}"
   tasks:
     - name: Install worker packages
       ansible.builtin.apt:

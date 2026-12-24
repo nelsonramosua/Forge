@@ -261,7 +261,8 @@ jobs:
           mkdir -p infra/ansible/group_vars/all
           cat > infra/ansible/group_vars/all/vault.yml << EOF
           vault_forge_master_key: "${{ secrets.FORGE_MASTER_KEY }}"
-          vault_forge_agent_token: "${{ secrets.FORGE_AGENT_TOKEN }}"
+          vault_forge_agent_tokens:
+            worker: "${{ secrets.FORGE_AGENT_TOKEN }}"
           vault_forge_admin_token: "${{ secrets.FORGE_ADMIN_TOKEN }}"
           vault_forge_github_webhook_secret: "${{ secrets.FORGE_GITHUB_WEBHOOK_SECRET }}"
           vault_cloudflare_api_token: "${{ secrets.CLOUDFLARE_API_TOKEN }}"
