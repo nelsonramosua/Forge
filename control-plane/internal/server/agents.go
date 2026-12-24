@@ -10,6 +10,12 @@ import (
 	"forge/control-plane/internal/store"
 )
 
+// The launcher accepts requests of at most 128 KiB, and JSON escapes make values longer.
+const (
+	maxSecretBytes = 32 << 10
+	maxEnvBytes    = 64 << 10
+)
+
 // authorizeAgent returns the agent that owns the request's token. The token is the only proof of identity; IDs in paths and bodies are checked against it.
 func (s *Server) authorizeAgent(w http.ResponseWriter, r *http.Request) (config.Agent, bool) {
 	agent, ok := s.cfg.AgentByToken(bearerToken(r))
@@ -69,7 +75,7 @@ func (s *Server) claimedPayload(ctx context.Context, task *store.Task) (map[stri
 	if err := json.Unmarshal([]byte(task.PayloadJSON), &payload); err != nil {
 		return nil, err
 	}
-	env := make(map[string]string)
+	env, size := make(map[string]string), 0
 	if task.Type == "run" && taskAction(task.PayloadJSON) != "stop" {
 		appName, _ := payload["app_name"].(string)
 		keys, _ := payload["env_keys"].([]interface{})
@@ -86,6 +92,9 @@ func (s *Server) claimedPayload(ctx context.Context, task *store.Task) (map[stri
 			if err != nil {
 				return nil, fmt.Errorf("secret %q of app %q: %w", key, appName, err)
 			}
+			if size += len(key) + len(value); size > maxEnvBytes {
+				return nil, fmt.Errorf("the secrets of app %q exceed %d KiB together", appName, maxEnvBytes>>10)
+			}
 			env[key] = value
 		}
 	}
@@ -95,7 +104,7 @@ func (s *Server) claimedPayload(ctx context.Context, task *store.Task) (map[stri
 }
 
 // failClaimedTask ends a task that was claimed but cannot be sent, so that it does not wait for its lease to expire.
-func (s *Server) failClaimedTask(ctx context.Context, task *store.Task) error {
+func (s *Server) failClaimedTask(ctx context.Context, task *store.Task, reason string) error {
 	if err := s.store.CompleteTask(ctx, task.ID, "failed"); err != nil {
 		return err
 	}
@@ -103,5 +112,5 @@ func (s *Server) failClaimedTask(ctx context.Context, task *store.Task) error {
 	if err != nil || !ok {
 		return err
 	}
-	return s.markDeploymentFailed(ctx, deployment, "the task or its secrets could not be read", taskAction(task.PayloadJSON) != "stop")
+	return s.markDeploymentFailed(ctx, deployment, reason, taskAction(task.PayloadJSON) != "stop")
 }

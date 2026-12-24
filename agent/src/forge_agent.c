@@ -14,6 +14,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -35,6 +36,16 @@
 #define MAX_ENV 64
 #define READ_CHUNK 4096
 #define LAUNCHER_MAX_MESSAGE (128 * 1024)
+/* The control plane keeps tasks far below this. */
+#define HTTP_MAX_RESPONSE (1024 * 1024)
+#define HTTP_TIMEOUT_MS 30000
+/* Longer than the control plane may hold a request while it waits for a task. */
+#define POLL_TIMEOUT_MS 60000
+/* The control plane requires an online window of at least two intervals. */
+#define HEARTBEAT_INTERVAL_MS 5000
+#define HEARTBEAT_TIMEOUT_MS 10000
+/* What systemd leaves for a last report while the agent stops. */
+#define STOPPING_TIMEOUT_MS 5000
 #define CHILD_PATH "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 struct agent_config {
@@ -71,10 +82,10 @@ struct task {
     bool repo_credential_required;
     char commit_sha[128];
     char workdir[512];
-    char run_command[1024];
+    char *run_command;
     char health_path[256];
-    char health_interval[32];
-    char health_timeout[32];
+    long health_interval_ms;
+    long health_timeout_ms;
     int health_retries;
     int port;
     long memory_bytes;
@@ -102,9 +113,12 @@ struct metrics_state {
 
 static int run_stop_task(const struct agent_config *cfg, const struct task *task);
 static void sleep_millis(long ms);
+static bool pause_millis(long ms);
 static bool is_commit_sha(const char *value);
 
 static volatile sig_atomic_t running = 1;
+/* The task being worked on, or 0. Heartbeats carry it to renew its lease. */
+static atomic_long current_task;
 static struct metrics_state metrics = {.mu = PTHREAD_MUTEX_INITIALIZER};
 /* Held from taking a chunk of output until it was posted, which keeps the output in order. */
 static pthread_mutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -351,7 +365,33 @@ static bool task_security_valid(const struct agent_config *cfg, const struct tas
            (!task->commit_sha[0] || is_commit_sha(task->commit_sha));
 }
 
-static int connect_tcp(const char *host, int port) {
+static long long now_millis(void) {
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1000LL + now.tv_nsec / 1000000LL;
+}
+
+/* Waits until the descriptor is ready. Returns false at the deadline or, if stoppable, when the agent is asked to stop. */
+static bool wait_ready(int fd, short events, long long deadline, bool stoppable) {
+    while (!stoppable || running) {
+        long long left = deadline - now_millis();
+        if (left <= 0) {
+            return false;
+        }
+        struct pollfd pfd = {.fd = fd, .events = events};
+        int ready = poll(&pfd, 1, left < 500 ? (int)left : 500);
+        if (ready > 0) {
+            return true;
+        }
+        if (ready < 0 && errno != EINTR) {
+            return false;
+        }
+    }
+    return false;
+}
+
+/* Connects before the deadline. The returned socket does not block. */
+static int connect_tcp(const char *host, int port, long long deadline) {
     char port_text[16];
     snprintf(port_text, sizeof(port_text), "%d", port);
     struct addrinfo hints;
@@ -364,129 +404,134 @@ static int connect_tcp(const char *host, int port) {
     }
     int fd = -1;
     for (struct addrinfo *rp = result; rp; rp = rp->ai_next) {
-        fd = socket(rp->ai_family, rp->ai_socktype | SOCK_CLOEXEC, rp->ai_protocol);
+        fd = socket(rp->ai_family, rp->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, rp->ai_protocol);
         if (fd < 0) {
             continue;
         }
         if (connect(fd, rp->ai_addr, rp->ai_addrlen) == 0) {
             break;
         }
+        int failure = errno;
+        socklen_t failure_len = sizeof(failure);
+        if (failure == EINPROGRESS && wait_ready(fd, POLLOUT, deadline, false) &&
+            getsockopt(fd, SOL_SOCKET, SO_ERROR, &failure, &failure_len) == 0 && failure == 0) {
+            break;
+        }
         close(fd);
         fd = -1;
     }
     freeaddrinfo(result);
-    if (fd >= 0) {
-        struct timeval timeout = {.tv_sec = 30, .tv_usec = 0};
-        if (setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
-            setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
-            close(fd);
-            return -1;
-        }
-    }
     return fd;
 }
 
-static int append_buffer(char **buffer, size_t *len, size_t *cap, const char *data, size_t data_len) {
-    if (*len + data_len + 1 > *cap) {
-        size_t next = *cap ? *cap * 2 : 8192;
-        while (*len + data_len + 1 > next) {
-            next *= 2;
+static bool send_all(int fd, const char *data, size_t len, long long deadline) {
+    while (len > 0) {
+        ssize_t n = send(fd, data, len, MSG_NOSIGNAL);
+        if (n > 0) {
+            data += n;
+            len -= (size_t)n;
+        } else if (n < 0 && (errno == EAGAIN || errno == EINTR)) {
+            if (!wait_ready(fd, POLLOUT, deadline, false)) {
+                return false;
+            }
+        } else {
+            return false;
         }
-        char *resized = realloc(*buffer, next);
-        if (!resized) {
-            return -1;
-        }
-        *buffer = resized;
-        *cap = next;
     }
-    memcpy(*buffer + *len, data, data_len);
-    *len += data_len;
-    (*buffer)[*len] = '\0';
-    return 0;
+    return true;
 }
 
-static int http_request(const struct agent_config *cfg, const char *method, const char *path, const char *body, struct http_response *response) {
+/* Reads until the peer closes, the buffer is full or the deadline passes. Returns the length, or -1 unless the peer closed. */
+static ssize_t receive_all(int fd, char *buffer, size_t size, long long deadline, bool stoppable) {
+    size_t len = 0;
+    while (len < size) {
+        if (!wait_ready(fd, POLLIN, deadline, stoppable && len == 0)) {
+            return -1;
+        }
+        ssize_t n = recv(fd, buffer + len, size - len, 0);
+        if (n == 0) {
+            return (ssize_t)len;
+        }
+        if (n > 0) {
+            len += (size_t)n;
+        } else if (errno != EAGAIN && errno != EINTR) {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+/* Splits a complete response. Refuses it unless its length proves that nothing is missing. */
+static const char *parse_response(char *raw, size_t len, struct http_response *response) {
+    char *end = memmem(raw, len, "\r\n\r\n", 4);
+    if (!end || sscanf(raw, "HTTP/1.%*1[01] %3d", &response->status) != 1) {
+        return "invalid response header";
+    }
+    *end = '\0';
+    char *body = end + 4;
+    size_t body_len = len - (size_t)(body - raw);
+    const char *encoding = strcasestr(raw, "\r\nTransfer-Encoding:");
+    const char *length = strcasestr(raw, "\r\nContent-Length:");
+    if (encoding) {
+        return "unexpected transfer encoding";
+    }
+    if (!length && response->status != 204) {
+        return "response without a length";
+    }
+    if (body_len != (length ? strtoul(length + strlen("\r\nContent-Length:"), NULL, 10) : 0)) {
+        return "incomplete response";
+    }
+    if (memchr(body, '\0', body_len)) {
+        return "response contains a zero byte";
+    }
+    response->body = strndup(body, body_len);
+    return response->body ? NULL : "out of memory";
+}
+
+/* Sends one request. Returns 0 only after a complete response. HTTP/1.0 keeps the server from sending chunks. */
+static int http_request(const struct agent_config *cfg, const char *method, const char *path, const char *body, long timeout_ms, struct http_response *response) {
     memset(response, 0, sizeof(*response));
     char host[256];
     int port = 0;
     if (!parse_control_url(cfg->control_url, host, sizeof(host), &port)) {
         return -1;
     }
-    int fd = connect_tcp(host, port);
+    long long deadline = now_millis() + (running ? timeout_ms : STOPPING_TIMEOUT_MS);
+    int fd = connect_tcp(host, port, deadline);
     if (fd < 0) {
         return -1;
     }
     size_t body_len = body ? strlen(body) : 0;
     char header[2048];
     int header_len = snprintf(header, sizeof(header),
-                              "%s %s HTTP/1.1\r\n"
+                              "%s %s HTTP/1.0\r\n"
                               "Host: %s\r\n"
                               "User-Agent: forge-agent/0.1\r\n"
-                              "Connection: close\r\n"
                               "Content-Type: application/json\r\n"
                               "Content-Length: %zu\r\n"
-                              "%s%s%s"
+                              "Authorization: Bearer %s\r\n"
                               "\r\n",
-                              method,
-                              path,
-                              host,
-                              body_len,
-                              cfg->token[0] ? "Authorization: Bearer " : "",
-                              cfg->token[0] ? cfg->token : "",
-                              cfg->token[0] ? "\r\n" : "");
-    if (header_len < 0 || header_len >= (int)sizeof(header)) {
-        close(fd);
-        return -1;
-    }
-    if (write(fd, header, (size_t)header_len) != header_len) {
-        close(fd);
-        return -1;
-    }
-    if (body_len && write(fd, body, body_len) != (ssize_t)body_len) {
-        close(fd);
-        return -1;
-    }
-
-    char *raw = NULL;
-    size_t len = 0;
-    size_t cap = 0;
-    char chunk[READ_CHUNK];
-    for (;;) {
-        ssize_t n = read(fd, chunk, sizeof(chunk));
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            free(raw);
-            close(fd);
-            return -1;
-        }
-        if (n == 0) {
-            break;
-        }
-        if (append_buffer(&raw, &len, &cap, chunk, (size_t)n) < 0) {
-            free(raw);
-            close(fd);
-            return -1;
-        }
+                              method, path, host, body_len, cfg->token);
+    /* The body can hold secrets, so it stays in one buffer that is wiped. */
+    const size_t size = HTTP_MAX_RESPONSE + 16 * 1024;
+    char *raw = malloc(size + 1);
+    ssize_t len = -1;
+    if (raw && header_len > 0 && header_len < (int)sizeof(header) && send_all(fd, header, (size_t)header_len, deadline) &&
+        send_all(fd, body ? body : "", body_len, deadline)) {
+        len = receive_all(fd, raw, size, deadline, timeout_ms == POLL_TIMEOUT_MS);
     }
     close(fd);
-    if (!raw) {
-        raw = calloc(1, 1);
+    const char *problem = NULL;
+    if (len >= 0) {
+        raw[len] = '\0';
+        problem = parse_response(raw, (size_t)len, response);
+        secure_zero(raw, (size_t)len);
     }
-
-    int status = 0;
-    sscanf(raw, "HTTP/%*s %d", &status);
-    char *body_start = strstr(raw, "\r\n\r\n");
-    if (body_start) {
-        body_start += 4;
-        response->body = strdup(body_start);
-    } else {
-        response->body = strdup("");
-    }
-    response->status = status;
     free(raw);
-    return 0;
+    if (problem) {
+        fprintf(stderr, "forge-agent: %s %s: %s\n", method, path, problem);
+    }
+    return len >= 0 && !problem ? 0 : -1;
 }
 
 static void http_response_free(struct http_response *response) {
@@ -523,128 +568,109 @@ static double task_json_double_default(const json_value_t *object, const char *k
     return fallback;
 }
 
-static int task_json_string_array(const json_value_t *object, const char *key, char **items, int max_items) {
-    const json_value_t *array = json_object_get(object, key);
-    if (!array || max_items <= 0) {
-        return 0;
-    }
+/* Copies an array of strings. Returns false if it does not fit, because running only a part would look like success. */
+static bool task_json_commands(const json_value_t *object, struct task *task) {
+    const json_value_t *array = json_object_get(object, "build_commands");
     size_t count = json_array_size(array);
-    if ((size_t)max_items < count) {
-        count = (size_t)max_items;
+    if (count > MAX_COMMANDS) {
+        return false;
     }
-    int written = 0;
     for (size_t i = 0; i < count; i++) {
-        const json_value_t *item = json_array_get(array, i);
-        if (!item) {
-            break;
-        }
-        char *text = json_value_strdup(item);
+        char *text = json_value_strdup(json_array_get(array, i));
         if (!text) {
-            break;
+            return false;
         }
-        items[written++] = text;
+        task->build_commands[task->build_command_count++] = text;
     }
-    return written;
+    return true;
 }
 
-static int task_json_env_object(const json_value_t *object, const char *key, struct env_pair *env, int max_env) {
-    const json_value_t *env_object = json_object_get(object, key);
-    if (!env_object || max_env <= 0) {
-        return 0;
+static bool task_json_env(const json_value_t *object, struct task *task) {
+    const json_value_t *env = json_object_get(object, "env");
+    size_t count = json_object_size(env);
+    if (count > MAX_ENV) {
+        return false;
     }
-    size_t count = json_object_size(env_object);
-    if ((size_t)max_env < count) {
-        count = (size_t)max_env;
-    }
-    int written = 0;
     for (size_t i = 0; i < count; i++) {
-        const char *name = json_object_key_at(env_object, i);
-        const json_value_t *value = json_object_value_at(env_object, i);
-        if (!name || !value) {
-            continue;
+        struct env_pair *pair = &task->env[task->env_count++];
+        pair->key = strdup(json_object_key_at(env, i));
+        pair->value = json_value_strdup(json_object_value_at(env, i));
+        if (!pair->key || !pair->value) {
+            return false;
         }
-        char *key_copy = strdup(name);
-        if (!key_copy) {
-            break;
-        }
-        char *value_copy = json_value_strdup(value);
-        if (!value_copy) {
-            free(key_copy);
-            break;
-        }
-        env[written].key = key_copy;
-        env[written].value = value_copy;
-        written++;
     }
-    return written;
+    return true;
 }
 
 static void task_free(struct task *task) {
     for (int i = 0; i < task->build_command_count; i++) {
         free(task->build_commands[i]);
     }
+    free(task->run_command);
     for (int i = 0; i < task->env_count; i++) {
         free(task->env[i].key);
+        if (task->env[i].value) {
+            secure_zero(task->env[i].value, strlen(task->env[i].value));
+        }
         free(task->env[i].value);
     }
 }
 
-static bool parse_task(const char *json, struct task *task) {
-    char *error = NULL;
-    json_value_t *root = json_parse(json, &error);
-    if (!root) {
-        fprintf(stderr, "forge-agent: json parse failed: %s\n", error ? error : "unknown error");
-        free(error);
-        return false;
-    }
-    if (json_object_size(root) == 0) {
-        free(error);
-        json_value_free(root);
-        return false;
-    }
+/* Reads a task. On failure, error says why without quoting the task, which may hold secrets, and task->id is set if it was readable. The task always needs task_free. */
+static bool parse_task(const char *json, struct task *task, char *error, size_t error_len) {
     memset(task, 0, sizeof(*task));
+    json_value_t *root = json_parse(json, NULL);
+    if (!root) {
+        snprintf(error, error_len, "the task is not valid JSON");
+        return false;
+    }
     task->id = task_json_long_default(root, "id", 0);
     task_json_optional_string(root, "request_id", task->request_id, sizeof(task->request_id));
+    if (!task->request_id[0]) {
+        snprintf(task->request_id, sizeof(task->request_id), "task-%ld", task->id);
+    }
     task->deployment_id = task_json_long_default(root, "deployment_id", 0);
     task->port = (int)task_json_long_default(root, "port", 0);
     const json_value_t *resources = json_object_get(root, "resources");
-    task->memory_bytes = task_json_long_default(resources, "memory_bytes", task_json_long_default(root, "memory_bytes", 0));
-    task->cpu = task_json_double_default(resources, "cpu", task_json_double_default(root, "cpu", 0.0));
-    task->health_retries = (int)task_json_long_default(root, "retries", 3);
-    bool ok = true;
-    ok &= task_json_string(root, "type", task->type, sizeof(task->type));
+    task->memory_bytes = task_json_long_default(resources, "memory_bytes", 0);
+    task->cpu = task_json_double_default(resources, "cpu", 0.0);
     task_json_optional_string(root, "action", task->action, sizeof(task->action));
-    ok &= task_json_string(root, "app_name", task->app_name, sizeof(task->app_name));
-    ok &= task_json_string(root, "repo_url", task->repo_url, sizeof(task->repo_url));
     task_json_optional_string(root, "repo_full_name", task->repo_full_name, sizeof(task->repo_full_name));
     task->repo_credential_required = task_json_long_default(root, "repo_credential_required", 0) != 0;
-    ok &= task_json_string(root, "commit_sha", task->commit_sha, sizeof(task->commit_sha));
-    ok &= task_json_string(root, "workdir", task->workdir, sizeof(task->workdir));
-    ok &= task_json_string(root, "run_command", task->run_command, sizeof(task->run_command));
     const json_value_t *health = json_object_get(root, "health");
-    if (health) {
-        ok &= task_json_string(health, "path", task->health_path, sizeof(task->health_path));
-        ok &= task_json_string(health, "interval", task->health_interval, sizeof(task->health_interval));
-        ok &= task_json_string(health, "timeout", task->health_timeout, sizeof(task->health_timeout));
-        task->health_retries = (int)task_json_long_default(health, "retries", task->health_retries);
-    }
-    if (!task->health_path[0]) {
-        snprintf(task->health_path, sizeof(task->health_path), "/");
-    }
-    if (!task->health_interval[0]) {
-        snprintf(task->health_interval, sizeof(task->health_interval), "10s");
-    }
-    if (!task->health_timeout[0]) {
-        snprintf(task->health_timeout, sizeof(task->health_timeout), "3s");
-    }
-    task->build_command_count = task_json_string_array(root, "build_commands", task->build_commands, MAX_COMMANDS);
-    task->env_count = task_json_env_object(root, "env", task->env, MAX_ENV);
-    if (!task->request_id[0] && task->id > 0) {
-        snprintf(task->request_id, sizeof(task->request_id), "task-%ld", task->id);
+    task->health_interval_ms = task_json_long_default(health, "interval_ms", 0);
+    task->health_timeout_ms = task_json_long_default(health, "timeout_ms", 0);
+    task->health_retries = (int)task_json_long_default(health, "retries", 0);
+    task->run_command = json_value_strdup(json_object_get(root, "run_command"));
+
+    const char *bad = NULL;
+    if (task->id <= 0 || task->deployment_id <= 0) {
+        bad = "id";
+    } else if (!task_json_string(root, "type", task->type, sizeof(task->type))) {
+        bad = "type";
+    } else if (!task_json_string(root, "app_name", task->app_name, sizeof(task->app_name))) {
+        bad = "app_name";
+    } else if (!task_json_string(root, "repo_url", task->repo_url, sizeof(task->repo_url))) {
+        bad = "repo_url";
+    } else if (!task_json_string(root, "commit_sha", task->commit_sha, sizeof(task->commit_sha))) {
+        bad = "commit_sha";
+    } else if (!task_json_string(root, "workdir", task->workdir, sizeof(task->workdir)) || !task->workdir[0]) {
+        bad = "workdir";
+    } else if (!task->run_command) {
+        bad = "run_command";
+    } else if (!task_json_string(health, "path", task->health_path, sizeof(task->health_path)) ||
+               task->health_interval_ms <= 0 || task->health_timeout_ms <= 0 || task->health_retries <= 0) {
+        bad = "health";
+    } else if (!task_json_commands(root, task)) {
+        bad = "build_commands";
+    } else if (!task_json_env(root, task)) {
+        bad = "env";
     }
     json_value_free(root);
-    free(error);
-    return ok && task->id > 0 && task->deployment_id > 0 && task->type[0] && task->workdir[0];
+    if (bad) {
+        snprintf(error, error_len, "the task field %s is missing, invalid or too large", bad);
+    }
+    return !bad;
 }
 
 static long read_meminfo_kb(const char *key) {
@@ -684,7 +710,6 @@ static void refresh_metrics(void) {
     metrics.cpu_used = read_load_average();
     metrics.memory_capacity = total;
     metrics.memory_used = total > available ? total - available : 0;
-    metrics.last_heartbeat = time(NULL);
     pthread_mutex_unlock(&metrics.mu);
 }
 
@@ -714,7 +739,7 @@ static int post_event(const struct agent_config *cfg, long task_id, const char *
     char path[128];
     snprintf(path, sizeof(path), "/api/v1/tasks/%ld/events", task_id);
     struct http_response resp;
-    int rc = http_request(cfg, "POST", path, body, &resp);
+    int rc = http_request(cfg, "POST", path, body, HTTP_TIMEOUT_MS, &resp);
     free(body);
     if (rc == 0) {
         http_response_free(&resp);
@@ -722,7 +747,8 @@ static int post_event(const struct agent_config *cfg, long task_id, const char *
     return rc;
 }
 
-static int complete_task(const struct agent_config *cfg, long task_id, const char *request_id, const char *status, const char *message, pid_t pid, int port) {
+/* Reports the end of a task until the control plane has accepted it, because nobody else would. */
+static void complete_task(const struct agent_config *cfg, long task_id, const char *request_id, const char *status, const char *message, pid_t pid, int port) {
     char *escaped_status = json_escape(status);
     char *escaped_message = json_escape(message);
     char *escaped_request_id = json_escape(request_id);
@@ -742,17 +768,33 @@ static int complete_task(const struct agent_config *cfg, long task_id, const cha
     free(escaped_message);
     free(escaped_request_id);
     if (!body) {
-        return -1;
+        fprintf(stderr, "forge-agent: out of memory while reporting task %ld\n", task_id);
+        return;
     }
     char path[128];
     snprintf(path, sizeof(path), "/api/v1/tasks/%ld/complete", task_id);
-    struct http_response resp;
-    int rc = http_request(cfg, "POST", path, body, &resp);
-    free(body);
-    if (rc == 0) {
+    long wait = 1000;
+    for (bool accepted = false; !accepted;) {
+        bool last = !running;
+        struct http_response resp;
+        int code = http_request(cfg, "POST", path, body, HTTP_TIMEOUT_MS, &resp) == 0 ? resp.status : 0;
         http_response_free(&resp);
+        accepted = code >= 200 && code < 300;
+        if (!accepted && (code == 400 || code == 404 || code == 409 || code == 413)) {
+            fprintf(stderr, "forge-agent: the control plane refused the report of task %ld with status %d\n", task_id, code);
+            break;
+        }
+        if (!accepted && last) {
+            fprintf(stderr, "forge-agent: stopping without having reported task %ld\n", task_id);
+            break;
+        }
+        if (!accepted) {
+            fprintf(stderr, "forge-agent: cannot report task %ld (status %d); retrying\n", task_id, code);
+            pause_millis(wait);
+            wait = wait < 15000 ? wait * 2 : 30000;
+        }
     }
-    return rc;
+    free(body);
 }
 
 static char *json_format_append(char *json, const char *fmt, const char *value) {
@@ -1045,8 +1087,8 @@ static int run_git_process(const struct agent_config *cfg, const struct task *ta
     clock_gettime(CLOCK_MONOTONIC, &start);
     while (true) {
         long left = limit - elapsed_millis(&start);
-        if (left <= 0) {
-            timed_out = true;
+        if (left <= 0 || !running) {
+            timed_out = left <= 0;
             kill(-pid, SIGKILL);
             break;
         }
@@ -1131,7 +1173,7 @@ static int fetch_repo_credential(const struct agent_config *cfg, const struct ta
         return -1;
     }
     struct http_response resp;
-    int rc = http_request(cfg, "POST", path, NULL, &resp);
+    int rc = http_request(cfg, "POST", path, NULL, HTTP_TIMEOUT_MS, &resp);
     if (rc != 0) {
         return -1;
     }
@@ -1342,55 +1384,54 @@ static void sleep_millis(long ms) {
     }
 }
 
-static int duration_seconds(const char *value, int fallback) {
-    if (!value || !value[0]) {
-        return fallback;
+/* Sleeps unless the agent is asked to stop. Returns whether it still runs. */
+static bool pause_millis(long ms) {
+    long long end = now_millis() + ms;
+    for (long long left = ms; running && left > 0; left = end - now_millis()) {
+        sleep_millis(left < 200 ? (long)left : 200);
     }
-    char *end = NULL;
-    long n = strtol(value, &end, 10);
-    if (n <= 0) {
-        return fallback;
-    }
-    if (end && strcmp(end, "ms") == 0) {
-        return (int)((n + 999) / 1000);
-    }
-    return (int)n;
+    return running;
 }
 
-static bool health_check_once(int port, const char *path) {
-    int fd = connect_tcp("127.0.0.1", port);
+/* Asks the app for its health path. The timeout covers the whole answer up to the status line. */
+static bool health_check_once(int port, const char *path, long timeout_ms) {
+    long long deadline = now_millis() + timeout_ms;
+    int fd = connect_tcp("127.0.0.1", port, deadline);
     if (fd < 0) {
         return false;
     }
     char req[512];
     snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", path);
-    if (write(fd, req, strlen(req)) < 0) {
-        close(fd);
-        return false;
-    }
-    char response[128] = {0};
-    if (read(fd, response, sizeof(response) - 1) < 0) {
-        close(fd);
-        return false;
+    char response[16] = {0};
+    size_t len = 0;
+    /* "HTTP/1.1 200" is all that matters. */
+    bool open = send_all(fd, req, strlen(req), deadline);
+    while (open && len < 12 && wait_ready(fd, POLLIN, deadline, false)) {
+        ssize_t n = recv(fd, response + len, 12 - len, 0);
+        if (n > 0) {
+            len += (size_t)n;
+        } else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+            open = false;
+        }
     }
     close(fd);
     int status = 0;
-    sscanf(response, "HTTP/%*s %d", &status);
-    return status >= 200 && status < 400;
+    return len == 12 && sscanf(response, "HTTP/%*3s %3d", &status) == 1 && status >= 200 && status < 400;
 }
 
 static int run_app_task(const struct agent_config *cfg, const struct task *task) {
     char error[320] = "health checks failed";
     long pid = launcher_start(cfg, task, task->run_command, 0, error, sizeof(error));
-    int interval = duration_seconds(task->health_interval, 10);
-    int retries = task->health_retries > 0 ? task->health_retries : 3;
-    for (int i = 0; pid > 0 && i < retries; i++) {
-        sleep((unsigned int)interval);
+    for (int i = 0; pid > 0 && i < task->health_retries; i++) {
+        if (!pause_millis(task->health_interval_ms)) {
+            snprintf(error, sizeof(error), "the agent was stopped during the health checks");
+            break;
+        }
         if (!launcher_app_running(cfg, task, error, sizeof(error))) {
             break;
         }
         /* Checked again after the probe: if the app died meanwhile, something else answered on its port. */
-        if (health_check_once(task->port, task->health_path) && launcher_app_running(cfg, task, error, sizeof(error))) {
+        if (health_check_once(task->port, task->health_path, task->health_timeout_ms) && launcher_app_running(cfg, task, error, sizeof(error))) {
             complete_task(cfg, task->id, task->request_id, "succeeded", "health checks passed", pid, task->port);
             return 0;
         }
@@ -1426,7 +1467,7 @@ static int register_agent(const struct agent_config *cfg) {
         return -1;
     }
     struct http_response resp;
-    int rc = http_request(cfg, "POST", "/api/v1/agents/register", body, &resp);
+    int rc = http_request(cfg, "POST", "/api/v1/agents/register", body, HTTP_TIMEOUT_MS, &resp);
     free(body);
     if (rc == 0) {
         rc = resp.status >= 200 && resp.status < 300 ? 0 : -1;
@@ -1435,40 +1476,60 @@ static int register_agent(const struct agent_config *cfg) {
     return rc;
 }
 
-static int heartbeat(const struct agent_config *cfg) {
+static void heartbeat(const struct agent_config *cfg) {
     refresh_metrics();
     pthread_mutex_lock(&metrics.mu);
     double cpu_used = metrics.cpu_used;
     long memory_used = metrics.memory_used;
     pthread_mutex_unlock(&metrics.mu);
-    char *body = format_json("{\"cpu_used\":%.2f,\"memory_used\":%ld}", cpu_used, memory_used);
+    char *body = format_json("{\"cpu_used\":%.2f,\"memory_used\":%ld,\"task_id\":%ld}", cpu_used, memory_used, atomic_load(&current_task));
     if (!body) {
-        return -1;
+        return;
     }
     char path[256];
     snprintf(path, sizeof(path), "/api/v1/agents/%s/heartbeat", cfg->agent_id);
     struct http_response resp;
-    int rc = http_request(cfg, "POST", path, body, &resp);
+    int code = http_request(cfg, "POST", path, body, HEARTBEAT_TIMEOUT_MS, &resp) == 0 ? resp.status : 0;
     free(body);
-    if (rc == 0) {
-        http_response_free(&resp);
+    http_response_free(&resp);
+    if (code >= 200 && code < 300) {
+        pthread_mutex_lock(&metrics.mu);
+        metrics.last_heartbeat = time(NULL);
+        pthread_mutex_unlock(&metrics.mu);
+    } else if (code == 404) {
+        /* The control plane does not know this agent, for example because its database was replaced. */
+        register_agent(cfg);
+    } else {
+        fprintf(stderr, "forge-agent: heartbeat failed (status %d)\n", code);
     }
-    return rc;
+}
+
+/* Heartbeats have their own thread, so that neither a long build nor a waiting poll makes a healthy worker look offline. */
+static void *heartbeat_thread(void *arg) {
+    const struct agent_config *cfg = arg;
+    while (running) {
+        long long start = now_millis();
+        heartbeat(cfg);
+        long long left = HEARTBEAT_INTERVAL_MS - (now_millis() - start);
+        pause_millis(left > 1000 ? (long)left : 1000);
+    }
+    return NULL;
 }
 
 // Validates and dispatches one control-plane task into the build, run, or stop execution paths.
 static void handle_task(const struct agent_config *cfg, const char *json) {
     struct task task;
-    if (!parse_task(json, &task)) {
-        fprintf(stderr, "forge-agent: could not parse task: %s\n", json);
-        return;
-    }
-    if (!task_security_valid(cfg, &task)) {
+    char error[320];
+    bool valid = parse_task(json, &task, error, sizeof(error));
+    atomic_store(&current_task, task.id);
+    if (!valid) {
+        fprintf(stderr, "forge-agent: task %ld rejected: %s\n", task.id, error);
+        if (task.id > 0) {
+            complete_task(cfg, task.id, task.request_id, "failed", error, 0, 0);
+        }
+    } else if (!task_security_valid(cfg, &task)) {
         complete_task(cfg, task.id, task.request_id, "failed", "task failed security validation", 0, 0);
-        task_free(&task);
-        return;
-    }
-    if (strcmp(task.action, "stop") == 0) {
+    } else if (strcmp(task.action, "stop") == 0) {
         run_stop_task(cfg, &task);
     } else if (strcmp(task.type, "build") == 0) {
         run_build_task(cfg, &task);
@@ -1477,6 +1538,7 @@ static void handle_task(const struct agent_config *cfg, const char *json) {
     } else {
         complete_task(cfg, task.id, task.request_id, "failed", "unknown task type", 0, 0);
     }
+    atomic_store(&current_task, 0);
     task_free(&task);
 }
 
@@ -1641,22 +1703,26 @@ int main(void) {
 
     while (running && register_agent(&cfg) != 0) {
         fprintf(stderr, "forge-agent: registration failed; retrying\n");
-        sleep(2);
+        pause_millis(2000);
     }
 
-    while (running) {
-        heartbeat(&cfg);
-        char path[256];
-        snprintf(path, sizeof(path), "/api/v1/agents/%s/tasks", cfg.agent_id);
-        struct http_response resp;
-        if (http_request(&cfg, "GET", path, NULL, &resp) == 0) {
-            if (resp.status == 200 && resp.body && resp.body[0]) {
-                handle_task(&cfg, resp.body);
-            }
-            http_response_free(&resp);
-        }
-        sleep((unsigned int)cfg.poll_sleep_seconds);
+    pthread_t beat_thread;
+    if (pthread_create(&beat_thread, NULL, heartbeat_thread, &cfg) != 0) {
+        fprintf(stderr, "forge-agent: cannot start the heartbeat thread\n");
+        return 1;
     }
+
+    char path[256];
+    snprintf(path, sizeof(path), "/api/v1/agents/%s/tasks", cfg.agent_id);
+    while (running) {
+        struct http_response resp;
+        if (http_request(&cfg, "GET", path, NULL, POLL_TIMEOUT_MS, &resp) == 0 && resp.status == 200) {
+            handle_task(&cfg, resp.body);
+        }
+        http_response_free(&resp);
+        pause_millis(cfg.poll_sleep_seconds * 1000L);
+    }
+    pthread_join(beat_thread, NULL);
     pthread_join(log_thread, NULL);
     return 0;
 }

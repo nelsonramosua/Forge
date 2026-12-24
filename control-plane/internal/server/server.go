@@ -984,8 +984,16 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request, ag
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if err := s.store.UpdateAgentHeartbeat(r.Context(), agentID, max(req.CPUUsed, 0), max(req.MemoryUsed, 0)); err != nil {
+	known, err := s.store.UpdateAgentHeartbeat(r.Context(), agentID, max(req.CPUUsed, 0), max(req.MemoryUsed, 0))
+	if err == nil && known && req.TaskID > 0 {
+		err = s.store.RenewLease(r.Context(), agentID, req.TaskID)
+	}
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !known {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "agent is not registered"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -1007,7 +1015,7 @@ func (s *Server) handleAgentTasks(w http.ResponseWriter, r *http.Request, agentI
 			payload, err := s.claimedPayload(r.Context(), task)
 			if err != nil {
 				log.Printf("task %d cannot be delivered: %v", task.ID, err)
-				if err := s.failClaimedTask(r.Context(), task); err != nil {
+				if err := s.failClaimedTask(r.Context(), task, err.Error()); err != nil {
 					writeError(w, http.StatusInternalServerError, err)
 					return
 				}
@@ -1272,6 +1280,14 @@ func (s *Server) handleAppSubroutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if req.Repo != "" && !s.claimAppForSecret(w, r, appName, req.Repo) {
+		return
+	}
+	if !forgeyaml.ValidEnvName(key) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid secret name"})
+		return
+	}
+	if strings.ContainsRune(req.Value, 0) || len(key)+len(req.Value) > maxSecretBytes {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("a secret must not contain zero bytes or exceed %d KiB", maxSecretBytes>>10)})
 		return
 	}
 	nonce, ciphertext, err := s.vault.Encrypt(req.Value, appName+":"+key)
@@ -2021,14 +2037,20 @@ func (s *Server) taskPayload(ctx context.Context, deployment store.Deployment, a
 			"cpu":          appConfig.Resources.CPU,
 		},
 		"health": map[string]interface{}{
-			"path":     appConfig.Health.Path,
-			"interval": appConfig.Health.Interval,
-			"timeout":  appConfig.Health.Timeout,
-			"retries":  appConfig.Health.Retries,
+			"path":        appConfig.Health.Path,
+			"interval_ms": durationMillis(appConfig.Health.Interval),
+			"timeout_ms":  durationMillis(appConfig.Health.Timeout),
+			"retries":     appConfig.Health.Retries,
 		},
 		// Only the names are stored. The values are decrypted when the agent claims the task.
 		"env_keys": appConfig.Env,
 	}, nil
+}
+
+// durationMillis converts a duration that the manifest parser already accepted.
+func durationMillis(value string) int64 {
+	duration, _ := time.ParseDuration(value)
+	return max(duration.Milliseconds(), 1)
 }
 
 func taskAction(payloadJSON string) string {
@@ -2393,6 +2415,9 @@ func validCommitSHA(value string) bool {
 }
 
 func validRepoName(value string) bool {
+	if len(value) > 200 {
+		return false
+	}
 	owner, repo, ok := strings.Cut(value, "/")
 	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
 		return false
@@ -2718,9 +2743,16 @@ func readJSON(r *http.Request, target interface{}) error {
 }
 
 func writeJSON(w http.ResponseWriter, status int, value interface{}) {
+	// The length lets agents notice a response that was cut off.
+	body, err := json.Marshal(value)
+	if err != nil {
+		log.Printf("encode response: %v", err)
+		status, body = http.StatusInternalServerError, []byte(`{"error":"Internal Server Error"}`)
+	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
+	_, _ = w.Write(body)
 }
 
 func writeError(w http.ResponseWriter, status int, err error) {
@@ -2794,6 +2826,8 @@ type agentRegisterRequest struct {
 }
 
 type agentHeartbeatRequest struct {
+	// TaskID is the task in progress, or 0.
+	TaskID     int64   `json:"task_id"`
 	CPUUsed    float64 `json:"cpu_used"`
 	MemoryUsed int64   `json:"memory_used"`
 }

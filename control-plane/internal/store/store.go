@@ -211,12 +211,33 @@ ON CONFLICT(id) DO UPDATE SET
 	return err
 }
 
-func (s *Store) UpdateAgentHeartbeat(ctx context.Context, id string, cpuUsed float64, memoryUsed int64) error {
+// UpdateAgentHeartbeat records that an agent is alive and returns false if it never registered.
+func (s *Store) UpdateAgentHeartbeat(ctx context.Context, id string, cpuUsed float64, memoryUsed int64) (bool, error) {
 	now := timestamp(time.Now())
-	_, err := s.db.ExecContext(ctx, `
+	result, err := s.db.ExecContext(ctx, `
 UPDATE agents SET cpu_used=?, memory_used=?, status='online', last_seen=?, updated_at=? WHERE id=?;
 `, cpuUsed, memoryUsed, now, now, id)
-	return err
+	if err != nil {
+		return false, err
+	}
+	updated, err := result.RowsAffected()
+	return updated > 0, err
+}
+
+// RenewLease keeps a task and its deployment from expiring while its agent works on it.
+func (s *Store) RenewLease(ctx context.Context, agentID string, taskID int64) error {
+	now := timestamp(time.Now())
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `UPDATE tasks SET updated_at=? WHERE id=? AND agent_id=? AND status='in_progress';`, now, taskID, agentID)
+		if err != nil {
+			return err
+		}
+		if updated, err := result.RowsAffected(); err != nil || updated == 0 {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE deployments SET updated_at=? WHERE id=(SELECT deployment_id FROM tasks WHERE id=?) AND status IN ('building', 'deploying');`, now, taskID)
+		return err
+	})
 }
 
 func (s *Store) OnlineAgents(ctx context.Context, cutoff time.Time) ([]Agent, error) {

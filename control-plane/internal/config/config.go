@@ -10,6 +10,12 @@ import (
 	"time"
 )
 
+// Both match constants of the agent.
+const (
+	agentHeartbeatInterval = 5 * time.Second
+	maxTaskPollTimeout     = 50 * time.Second
+)
+
 type Config struct {
 	Addr          string
 	DBPath        string
@@ -112,6 +118,12 @@ func (cfg Config) Validate() error {
 	}
 	if len(cfg.MasterKey) != 32 {
 		return fmt.Errorf("FORGE_MASTER_KEY must decode to exactly 32 bytes")
+	}
+	if cfg.OnlineWindow < 2*agentHeartbeatInterval {
+		return fmt.Errorf("FORGE_ONLINE_WINDOW must be at least %s, because agents send a heartbeat every %s", 2*agentHeartbeatInterval, agentHeartbeatInterval)
+	}
+	if cfg.TaskPollTimeout < 0 || cfg.TaskPollTimeout > maxTaskPollTimeout {
+		return fmt.Errorf("FORGE_TASK_POLL_TIMEOUT must be between 0 and %s, because agents give up after a minute", maxTaskPollTimeout)
 	}
 	if len(cfg.AllowedRepos) == 0 {
 		return fmt.Errorf("FORGE_ALLOWED_REPOS must contain at least one owner/repo entry")

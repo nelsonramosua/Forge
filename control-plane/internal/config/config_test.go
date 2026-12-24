@@ -78,3 +78,16 @@ func TestFromEnvRejectsUnsafeAllowlistValues(t *testing.T) {
 		t.Fatal("expected invalid admin app repo to be rejected")
 	}
 }
+
+func TestTimeoutsFitTheAgent(t *testing.T) {
+	for key, values := range map[string][]string{"FORGE_ONLINE_WINDOW": {"5s", "9s"}, "FORGE_TASK_POLL_TIMEOUT": {"51s", "-1s"}} {
+		for _, value := range values {
+			setValidEnv(t)
+			t.Setenv(key, value)
+			if _, err := FromEnv(); err == nil || !strings.Contains(err.Error(), key) {
+				t.Errorf("%s=%s: got %v", key, value, err)
+			}
+			t.Setenv(key, "")
+		}
+	}
+}

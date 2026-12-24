@@ -187,7 +187,7 @@ func TestSchedulingUsesOnlyEnrolledAndPermittedAgents(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := st.UpdateAgentHeartbeat(ctx, "worker-2", 1, 0); err != nil {
+		if _, err := st.UpdateAgentHeartbeat(ctx, "worker-2", 1, 0); err != nil {
 			t.Fatal(err)
 		}
 		if err := st.ClaimApp(ctx, app, "example/admin"); err != nil {
@@ -226,5 +226,72 @@ func TestRemovedAgentIsNotUsed(t *testing.T) {
 	}
 	if _, ok, err := srv.enrolledAgent(ctx, "removed"); ok || err != nil {
 		t.Fatalf("a removed agent still counts as a route target (%v)", err)
+	}
+}
+
+func TestHeartbeatRenewsOnlyTheAgentsOwnLease(t *testing.T) {
+	ctx := context.Background()
+	srv, handler, st := newRepoCredentialTestServer(t)
+	srv.cfg.TaskLeaseTimeout, srv.cfg.DeploymentLeaseTimeout = 30*time.Millisecond, 30*time.Millisecond
+	task := claimableTask(t, st, "build", `{}`)
+	if err := st.UpsertAgent(ctx, store.Agent{ID: "worker-2", Hostname: "worker-2"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ClaimNextTask(ctx, "worker-1"); err != nil {
+		t.Fatal(err)
+	}
+	beat := func(agent string, token string) {
+		time.Sleep(40 * time.Millisecond)
+		body := fmt.Sprintf(`{"cpu_used":0,"memory_used":0,"task_id":%d}`, task.ID)
+		if res := doJSON(handler, http.MethodPost, "/api/v1/agents/"+agent+"/heartbeat", body, token); res.Code != http.StatusOK {
+			t.Fatalf("heartbeat: %d %s", res.Code, res.Body)
+		}
+		if err := srv.sweepStaleWork(ctx, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	beat("worker-1", "agent-token")
+	assertDeploymentStatus(t, st, task.DeploymentID, "building")
+	beat("worker-2", "other-agent-token")
+	assertDeploymentStatus(t, st, task.DeploymentID, "failed")
+}
+
+func TestHeartbeatOfAnUnregisteredAgent(t *testing.T) {
+	_, handler, _ := newRepoCredentialTestServer(t)
+	if res := doJSON(handler, http.MethodPost, "/api/v1/agents/worker-1/heartbeat", `{"cpu_used":0,"memory_used":0}`, "agent-token"); res.Code != http.StatusNotFound {
+		t.Fatalf("got %d, want 404 so that the agent registers", res.Code)
+	}
+}
+
+func TestSecretLimits(t *testing.T) {
+	srv, handler, st := newRepoCredentialTestServer(t)
+	setTestSecret(t, srv, st, "app:API_KEY")
+	put := func(key string, value string) int {
+		body, _ := json.Marshal(map[string]string{"value": value})
+		return doJSON(handler, http.MethodPut, "/api/v1/apps/app/secrets/"+key, string(body), "admin-token").Code
+	}
+	for key, value := range map[string]string{"BIG": strings.Repeat("a", maxSecretBytes), "ZERO": "a\x00b", "PORT": "1", "1A": "x", "A-B": "x"} {
+		if code := put(key, value); code != http.StatusBadRequest {
+			t.Errorf("secret %s was accepted: %d", key, code)
+		}
+	}
+	for _, key := range []string{"A", "B", "C"} {
+		if code := put(key, strings.Repeat("a", maxSecretBytes-10)); code != http.StatusOK {
+			t.Fatalf("secret %s: %d", key, code)
+		}
+	}
+	task := claimableTask(t, st, "run", `{"app_name":"app","env_keys":["A","B","C"]}`)
+	if res := doJSON(handler, http.MethodGet, "/api/v1/agents/worker-1/tasks", "", "agent-token"); res.Code != http.StatusNoContent {
+		t.Fatalf("oversized environment was sent: %d", res.Code)
+	}
+	assertDeploymentStatus(t, st, task.DeploymentID, "failed")
+}
+
+func TestResponsesCarryTheirLength(t *testing.T) {
+	_, handler, st := newRepoCredentialTestServer(t)
+	claimableTask(t, st, "build", `{"app_name":"`+strings.Repeat("a", 5000)+`"}`)
+	res := doJSON(handler, http.MethodGet, "/api/v1/agents/worker-1/tasks", "", "agent-token")
+	if got := res.Header().Get("Content-Length"); res.Code != http.StatusOK || got != fmt.Sprint(res.Body.Len()) {
+		t.Fatalf("status %d, length %q for %d bytes", res.Code, got, res.Body.Len())
 	}
 }
