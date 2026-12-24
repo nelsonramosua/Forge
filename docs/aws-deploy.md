@@ -39,7 +39,7 @@ It writes:
 
 Minimum practical IAM permissions for the Terraform user:
 
-- EC2 VPC, subnet, route table, internet gateway, security group, key pair, and instance management.
+- EC2 VPC, subnet, route table, internet gateway, security group, key pair, volume, Elastic IP, and instance management.
 - IAM read access is not required by this Terraform stack.
 - Route 53 change permissions only if `manage_route53 = true`.
 
@@ -97,8 +97,10 @@ curl ifconfig.me
 
 ## 5. Apply AWS Terraform
 
+The state is kept in S3. Create the bucket and `backend.hcl` first, see [operations.md](operations.md#terraform-state).
+
 ```sh
-terraform -chdir=infra/terraform/aws init
+terraform -chdir=infra/terraform/aws init -backend-config=backend.hcl
 terraform -chdir=infra/terraform/aws fmt -check
 terraform -chdir=infra/terraform/aws validate
 terraform -chdir=infra/terraform/aws plan
@@ -115,7 +117,8 @@ Terraform creates:
 - Security group for the worker; worker inbound is only from the control-plane security group.
 - Worker instances do not receive an IAM instance profile, and EC2 metadata is locked to IMDSv2. In the Free Tier topology the worker still has a public IP for outbound package/app dependency downloads without a paid NAT gateway; its security group does not allow public inbound traffic.
 - EC2 key pair.
-- `forge-control-plane` EC2 instance.
+- `forge-control-plane` EC2 instance with a fixed public IP.
+- An encrypted 10 GB volume for the database. It survives the instance. Use a Nitro instance type such as `t3` or `t4g`, because the generated inventory names the disk as Nitro does.
 - `forge-worker-1` EC2 instance.
 - `infra/ansible/inventory.ini`.
 
@@ -178,7 +181,7 @@ For the first end-to-end test, set both records to **DNS only** in Cloudflare, n
 *   A  CONTROL_PLANE_PUBLIC_IP  DNS only
 ```
 
-To avoid future TLS issuance failures when control-plane IPs change, enable Cloudflare DNS-01 automation in Caddy:
+To issue certificates without public reachability of the origin, enable Cloudflare DNS-01 automation in Caddy:
 
 1. Add to `infra/ansible/group_vars/all/main.local.yml`:
 
@@ -286,6 +289,7 @@ openssl rand -hex 32      # vault_forge_agent_tokens: one per worker
 openssl rand -hex 32      # vault_forge_admin_token
 openssl rand -hex 32      # vault_forge_github_webhook_secret
 openssl rand -base64 24   # vault_grafana_admin_password
+# vault_forge_alert_webhook_url: receiver of the alerts, or set forge_alerts_disabled: true
 # Cloudflare DNS-01 (optional)
 # create token in Cloudflare dashboard with Zone.Zone:Read + Zone.DNS:Edit
 ```
@@ -304,6 +308,8 @@ The control plane fails closed if the token/key variables or the repository allo
 
 ## 8. Run Ansible
 
+Ansible deploys the last commit of your checkout, not uncommitted changes. To deploy from GitHub Actions, see the [settings of the deploy workflow](operations.md#settings-of-the-deploy-workflow).
+
 ```sh
 ANSIBLE_PRIVATE_KEY_FILE=~/.ssh/forge_aws \
 ansible-playbook -i infra/ansible/inventory.ini infra/ansible/playbook.yml --ask-vault-pass
@@ -319,7 +325,6 @@ From your machine:
 CONTROL_IP=$(terraform -chdir=infra/terraform/aws output -raw control_plane_public_ip)
 WORKER_PRIVATE_IP=$(terraform -chdir=infra/terraform/aws output -raw worker_private_ip)
 
-curl -fsS http://$CONTROL_IP:9090/-/healthy
 curl -fsS http://$CONTROL_IP:3000/api/health
 ```
 
@@ -337,6 +342,7 @@ ssh -i ~/.ssh/forge_aws ubuntu@$CONTROL_IP
 curl -fsS http://127.0.0.1:8080/healthz
 curl -fsS http://127.0.0.1:2019/config/
 curl -fsS http://127.0.0.1:8080/metrics
+curl -fsS http://127.0.0.1:9090/-/healthy
 curl -fsS http://$WORKER_PRIVATE_IP:9108/metrics
 systemctl status forge-control-plane caddy prometheus prometheus-alertmanager grafana-server
 ```
@@ -368,7 +374,7 @@ ssh -i "$SSH_KEY" \
   -o IdentitiesOnly=yes \
   -o ProxyCommand="ssh -i $SSH_KEY -o IdentitiesOnly=yes -W %h:%p ubuntu@$CONTROL_IP" \
   ubuntu@$WORKER_PRIVATE_IP \
-  'systemctl status forge-agent forge-exporter'
+  'systemctl status forge-launcher forge-agent forge-exporter'
 ```
 
 ## 10. GitHub End-To-End Test
@@ -497,7 +503,7 @@ ssh -i "$SSH_KEY" \
 
 ## 11. Cleanup
 
-To avoid costs, you may want to:
+The control plane and the database volume are protected. Take a [backup](operations.md#backups) if you need the data, remove both `prevent_destroy = true` lines from `infra/terraform/aws/main.tf`, and then:
 
 ```sh
 terraform -chdir=infra/terraform/aws destroy
@@ -507,5 +513,5 @@ Also check, then:
 
 - EC2 instances terminated.
 - EBS volumes deleted.
-- Elastic IPs none allocated.
+- No Elastic IP is left.
 - Route 53 records/hosted zones if you enabled them.

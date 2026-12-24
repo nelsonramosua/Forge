@@ -3,7 +3,7 @@
 ## Symptoms
 
 - A deployment enters `failed`.
-- `ForgeDeploymentFailures` alert fires.
+- `ForgeDeploymentFailures`, `ForgeAppsDown` or `ForgeRoutesOutOfSync` alert fires.
 - SSE logs show build, run, or health-check errors.
 
 ## Triage

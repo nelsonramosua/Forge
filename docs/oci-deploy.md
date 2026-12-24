@@ -45,7 +45,8 @@ Terraform creates:
 
 - VCN with public and private subnets.
 - No NAT gateway by default. The worker receives a public IP for outbound package downloads, but inbound traffic is still restricted by OCI security lists.
-- `forge-control-plane` with public IP.
+- `forge-control-plane` with a reserved public IP.
+- A 50 GB volume for the database. It survives the instance. With the two 50 GB boot volumes this stays within the 200 GB of Always Free block storage.
 - `forge-worker-1` reachable by the control plane on its private IP.
 - Optional OCI DNS zone and `A` records for `base_domain` and `*.base_domain`.
 - `infra/ansible/inventory.ini`.
@@ -155,6 +156,7 @@ openssl rand -hex 32      # vault_forge_agent_tokens: one per worker
 openssl rand -hex 32      # vault_forge_admin_token
 openssl rand -hex 32      # vault_forge_github_webhook_secret
 openssl rand -base64 24   # vault_grafana_admin_password
+# vault_forge_alert_webhook_url: receiver of the alerts, or set forge_alerts_disabled: true
 ```
 
 Edit the vault:
@@ -180,7 +182,7 @@ The bundled admin console lives in `examples/forge-admin`. To deploy it on OCI, 
 
 ## 4. Ansible
 
-Run Ansible through the generated inventory. The worker is reached via SSH ProxyJump through the control-plane VM.
+Run Ansible through the generated inventory. It deploys the last commit of your checkout, not uncommitted changes. The worker is reached via SSH ProxyJump through the control-plane VM.
 
 ```sh
 ANSIBLE_PRIVATE_KEY_FILE=~/.ssh/forge_oci \
@@ -193,7 +195,6 @@ From your machine:
 
 ```sh
 curl -fsS https://BASE_DOMAIN/healthz
-curl -fsS http://CONTROL_PLANE_PUBLIC_IP:9090/-/healthy
 curl -fsS http://CONTROL_PLANE_PUBLIC_IP:3000/api/health
 ```
 
@@ -203,6 +204,7 @@ From the control-plane VM:
 curl -fsS http://127.0.0.1:8080/healthz
 curl -fsS http://127.0.0.1:2019/config/
 curl -fsS http://127.0.0.1:8080/metrics
+curl -fsS http://127.0.0.1:9090/-/healthy
 curl -fsS http://WORKER_PRIVATE_IP:9108/metrics
 ```
 
@@ -210,7 +212,7 @@ Watch services:
 
 ```sh
 systemctl status forge-control-plane caddy prometheus prometheus-alertmanager grafana-server
-ssh -J ubuntu@CONTROL_PLANE_PUBLIC_IP ubuntu@WORKER_PRIVATE_IP 'systemctl status forge-agent forge-exporter'
+ssh -J ubuntu@CONTROL_PLANE_PUBLIC_IP ubuntu@WORKER_PRIVATE_IP 'systemctl status forge-launcher forge-agent forge-exporter'
 ```
 
 ## 6. GitHub Webhook
@@ -233,3 +235,5 @@ Watch events:
 ```sh
 curl -N -H "Authorization: Bearer ADMIN_TOKEN" https://BASE_DOMAIN/api/v1/events
 ```
+
+Backups, restore and monitoring are described in [operations.md](operations.md).

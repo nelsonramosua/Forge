@@ -82,7 +82,7 @@ GitHub
 │  Observability (on control-plane host)       │
 │  - Prometheus scrapes :8080 + worker :9108   │
 │  - forge-exporter bridges Unix socket -> HTTP│
-│  - Alertmanager: no-agents + deploy-failures │
+│  - Alertmanager: health, routes, backups     │
 │  - Grafana dashboard                         │
 └──────────────────────────────────────────────┘
 ```
@@ -221,10 +221,11 @@ For Cloudflare-hosted zones, you can enable DNS-01 automation with `forge_caddy_
 
 ### Observability
 
-- **`/metrics`** on the control plane exposes `forge_deployments_total{status}`, `forge_tasks_total{status}`, and `forge_agents_online`.
+- **`/metrics`** on the control plane exposes `forge_deployments{status}`, `forge_tasks{status}`, `forge_apps{state}`, `forge_agents_online`, `forge_routes_in_sync`, `forge_last_backup_timestamp_seconds` and the counter `forge_deployment_failures_total`.
 - **`forge-exporter`** bridges the agent's Unix socket metrics (cpu, memory, running processes, last heartbeat) to an HTTP endpoint at `:9108` for Prometheus to scrape.
-- **Alerts**: `ForgeNoOnlineAgents` (2 min, page) and `ForgeDeploymentFailures` (1 min, ticket).
-- **Retention**: task event logs are pruned after 30 days by the scheduler loop.
+- **Alerts** (`observability/alerts.yml`): control plane or workers down, routes out of sync, apps down, failed deployments and missing backups. They go to a webhook you configure; the playbook refuses to run without one unless `forge_alerts_disabled` is set.
+- **Retention**: each log line is pruned 30 days after it was written.
+- **Backups**: the database is copied every day and before updates, see [docs/operations.md](docs/operations.md).
 
 ### Infrastructure
 
@@ -237,9 +238,11 @@ Two independent Terraform stacks under `infra/terraform/`:
 | Outbound | NAT gateway (`create_nat_gateway=true` default) | NAT gateway or `worker_assign_public_ip=true` (free tier default) |
 | DNS | Route53 A records | OCI DNS (optional) |
 
-Workers have no public IP and no inbound internet access. They communicate with the control plane over the VPC private network. Only ports 80/443 (Caddy), 22 (SSH from admin CIDR), 9090/9093/3000 (observability from admin CIDR), and 8080 (control plane API from VPC CIDR) are open on the control plane. Workers only accept connections from the control plane security group on port 9108 (exporter) and 20000-39999 (app ports for Caddy proxying).
+Workers have no public IP and no inbound internet access. They communicate with the control plane over the VPC private network. Only ports 80/443 (Caddy), 22 (SSH from admin CIDR), 3000 (Grafana from admin CIDR), and 8080 (control plane API from VPC CIDR) are open on the control plane. Workers only accept connections from the control plane security group on port 9108 (exporter) and 20000-39999 (app ports for Caddy proxying).
 
-Ansible bootstraps both hosts: compiles Forge from source, renders `ansible-vault`-encrypted env files, installs and enables `systemd` units for `forge-control-plane`, `forge-agent`, `forge-exporter`, Caddy, Prometheus, Alertmanager, and Grafana.
+The database is on its own volume, and neither a new machine image nor `terraform destroy` removes it or the control plane. Prometheus and Alertmanager listen only on loopback.
+
+Ansible bootstraps both hosts: compiles the last commit with pinned Go and Rust versions, renders `ansible-vault`-encrypted env files, installs and enables `systemd` units for `forge-control-plane`, `forge-launcher`, `forge-agent`, `forge-exporter`, Caddy, Prometheus, Alertmanager, and Grafana.
 
 ---
 
@@ -368,6 +371,7 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_ADDR` | — | `:8080` | Control plane listen address |
 | `FORGE_DB_PATH` | — | `data/forge.db` | SQLite database path |
 | `FORGE_WORK_DIR` | — | `data/work` | Control-plane temporary clone/work directory |
+| `FORGE_BACKUP_DIR` | — | — | Directory of the database backups; when set, their age is exported as a metric |
 | `FORGE_CADDY_ADMIN_URL` | — | — | Caddy Admin API URL (e.g. `http://127.0.0.1:2019`) |
 | `FORGE_ONLINE_WINDOW` | — | `15s` | How long an agent counts as online after a heartbeat; at least `10s`, because agents send one every 5 s |
 | `FORGE_SCHEDULER_TICK` | — | `2s` | Scheduler polling interval |

@@ -39,6 +39,7 @@ tests/container/run.sh isolation.py    # apps and hostile builds try to reach to
 tests/container/run.sh lifecycle.py    # limits, logs, stop, agent and launcher restarts
 tests/container/run.sh builds.py       # build limits, timeouts, output, agent crash
 tests/container/run.sh state.py        # updates, cancels, killed agent and control plane, crashed app
+tests/container/run.sh backup.py       # backup job and restore
 tests/container/run.sh protocol.py     # heartbeats, lost reports, damaged responses, limits
 tests/container/run.sh trees.py        # hostile and large trees, state that must not pass between apps
 tests/container/run.sh fail_closed.py  # refused requests, and hosts without cgroups, namespaces or a recent kernel
@@ -69,7 +70,14 @@ terraform -chdir=infra/terraform/aws fmt -check
 terraform -chdir=infra/terraform/aws validate
 ```
 
-`terraform validate` requires `terraform init` and valid provider configuration for each cloud.
+Run the playbook of the last commit against two disposable containers, twice, and test the alert rules:
+
+```sh
+tests/ansible/run.sh
+promtool test rules tests/ansible/alerts_test.yml
+```
+
+`terraform validate` requires `terraform init`; without access to the state use `terraform init -backend=false`.
 If OCI returns NAT or DNS quota errors, use the Free Tier defaults documented in [oci-deploy.md](oci-deploy.md): `create_nat_gateway=false`, `worker_assign_public_ip=true`, `create_dns_zone=false`, and `manage_dns_records=false`.
 If OCI returns `Out of host capacity`, try `infra/terraform/oci/capacity-a1-min.tfvars.example`, then `capacity-e2-control-a1-worker.tfvars.example`.
 If both profiles fail, use `scripts/oci-capacity-loop.sh` to retry periodically.
@@ -78,7 +86,6 @@ If both profiles fail, use `scripts/oci-capacity-loop.sh` to retry periodically.
 
 ```sh
 curl -fsS https://BASE_DOMAIN/healthz
-curl -fsS http://CONTROL_PLANE_PUBLIC_IP:9090/-/healthy
 curl -fsS http://CONTROL_PLANE_PUBLIC_IP:3000/api/health
 ssh ubuntu@CONTROL_PLANE_PUBLIC_IP 'curl -fsS http://127.0.0.1:8080/healthz'
 ssh ubuntu@CONTROL_PLANE_PUBLIC_IP 'curl -fsS http://127.0.0.1:2019/config/'
