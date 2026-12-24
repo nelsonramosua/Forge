@@ -457,14 +457,49 @@ VALUES(?, ?, ?, ?, ?);
 	return event, nil
 }
 
+// PruneTaskEventsBefore deletes log lines by their own age, so that an app that has run for months keeps its recent ones.
 func (s *Store) PruneTaskEventsBefore(ctx context.Context, cutoff time.Time) error {
-	_, err := s.db.ExecContext(ctx, `
-DELETE FROM task_events
-WHERE deployment_id IN (
-  SELECT id FROM deployments WHERE updated_at < ?
-);
-`, timestamp(cutoff))
-	return err
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM task_events WHERE created_at < ?;`, timestamp(cutoff)); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM task_event_metadata WHERE task_event_id NOT IN (SELECT id FROM task_events);`)
+		return err
+	})
+}
+
+// AppHealth counts apps by whether their newest running deployment is "healthy" or "unhealthy", or "down" if nothing runs and the last deployment failed. Apps that were stopped do not count.
+func (s *Store) AppHealth(ctx context.Context) (map[string]int64, error) {
+	counts := map[string]int64{"healthy": 0, "unhealthy": 0, "down": 0}
+	running, err := s.LatestRunningDeploymentPerApp(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids, runs := make([]int64, 0, len(running)), make(map[string]bool, len(running))
+	for _, d := range running {
+		ids, runs[d.AppName] = append(ids, d.ID), true
+	}
+	observations, err := s.DeploymentHealthObservationsByDeploymentIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if observations[id].Status == "unhealthy" {
+			counts["unhealthy"]++
+		} else {
+			counts["healthy"]++
+		}
+	}
+	latest, err := s.LatestDeploymentPerApp(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range latest {
+		if d.Status == "failed" && !runs[d.AppName] {
+			counts["down"]++
+		}
+	}
+	return counts, nil
 }
 
 // SetSecret stores a secret of a claimed app. Without an owner, the first repository to use the name would receive it.

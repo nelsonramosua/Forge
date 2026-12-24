@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestStoreDeploymentAndTaskLifecycle(t *testing.T) {
@@ -272,5 +273,46 @@ func TestMigrationsRunOnceAndRefuseNewerDatabases(t *testing.T) {
 	_ = st.Close()
 	if _, err := Open(path); err == nil {
 		t.Fatal("a database from a newer version was opened")
+	}
+}
+
+func TestLogsArePrunedByTheirOwnAge(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "forge.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertAgent(ctx, Agent{ID: "worker-1", Hostname: "worker-1"}); err != nil {
+		t.Fatal(err)
+	}
+	d, err := st.CreateDeployment(ctx, Deployment{AppName: "app", Status: "running", ConfigJSON: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := st.CreateTask(ctx, Task{DeploymentID: d.ID, AgentID: "worker-1", Type: "run", PayloadJSON: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range []string{"old", "new"} {
+		if _, err := st.AddTaskEvent(ctx, TaskEvent{TaskID: task.ID, DeploymentID: d.ID, RequestID: "r", Message: message}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The app was deployed long ago and one line is from then.
+	for _, query := range []string{`UPDATE deployments SET updated_at='2020-01-01T00:00:00Z';`, `UPDATE task_events SET created_at='2020-01-01T00:00:00Z' WHERE message='old';`} {
+		if _, err := st.db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.PruneTaskEventsBefore(ctx, time.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	events, err := st.ListTaskEventsByDeployment(ctx, d.ID, 10, 0)
+	if err != nil || len(events) != 1 || events[0].Message != "new" {
+		t.Fatalf("left %+v, error %v", events, err)
+	}
+	var metadata int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM task_event_metadata;`).Scan(&metadata); err != nil || metadata != 1 {
+		t.Fatalf("%d metadata rows, error %v", metadata, err)
 	}
 }

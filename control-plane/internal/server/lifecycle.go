@@ -74,6 +74,9 @@ func (s *Server) announce(ctx context.Context, changed []store.Deployment) {
 		s.hub.publish("deployment", map[string]interface{}{
 			"id": deployment.ID, "status": deployment.Status, "agent_id": deployment.AssignedAgentID, "host": deployment.Host, "target_port": deployment.TargetPort,
 		})
+		if deployment.Status == "failed" {
+			s.failures.Add(1)
+		}
 		switch deployment.Status {
 		case "running", "stopping", "failed":
 			routes = true

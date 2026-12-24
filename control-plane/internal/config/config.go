@@ -20,6 +20,7 @@ type Config struct {
 	Addr          string
 	DBPath        string
 	WorkDir       string
+	BackupDir     string
 	BaseDomain    string
 	WebhookSecret string
 	Agents        []Agent
@@ -52,6 +53,7 @@ func FromEnv() (Config, error) {
 		Addr:             env("FORGE_ADDR", ":8080"),
 		DBPath:           env("FORGE_DB_PATH", "data/forge.db"),
 		WorkDir:          env("FORGE_WORK_DIR", "data/work"),
+		BackupDir:        env("FORGE_BACKUP_DIR", ""),
 		BaseDomain:       env("FORGE_BASE_DOMAIN", "forge.localhost"),
 		WebhookSecret:    os.Getenv("FORGE_GITHUB_WEBHOOK_SECRET"),
 		AdminToken:       os.Getenv("FORGE_ADMIN_TOKEN"),

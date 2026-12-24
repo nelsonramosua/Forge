@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -494,4 +495,40 @@ func TestRunFinishesOpenRequestsBeforeItReturns(t *testing.T) {
 	if err := <-done; err != nil || time.Since(start) > 3*time.Second {
 		t.Fatalf("Run returned %v after %s", err, time.Since(start))
 	}
+}
+
+// Findings 32 and 33.
+func TestMetricsShowFailuresAndHealth(t *testing.T) {
+	t.Parallel()
+	w := newWorker(t, "")
+	w.srv.cfg.BackupDir = t.TempDir()
+	expect := func(when string, lines ...string) {
+		t.Helper()
+		body := doJSON(w.handler, http.MethodGet, "/metrics", "", "admin-token").Body.String()
+		for _, line := range lines {
+			if !strings.Contains(body, line+"\n") {
+				t.Fatalf("%s: %q is missing in\n%s", when, line, body)
+			}
+		}
+	}
+	id := w.push()
+	expect("before", "forge_deployment_failures_total 0", `forge_apps{state="down"} 0`, "forge_last_backup_timestamp_seconds 0")
+	w.do("build", id, "failed")
+	expect("after a failure", "forge_deployment_failures_total 1", `forge_apps{state="down"} 1`)
+	w.do("stop", id, "succeeded")
+	w.later(time.Hour)
+	w.do("build", id, "succeeded")
+	w.do("run", id, "succeeded")
+	expect("after the retry", "forge_deployment_failures_total 1", `forge_apps{state="down"} 0`, `forge_apps{state="healthy"} 1`, "forge_routes_in_sync 1")
+	if err := w.st.SetDeploymentHealthObservation(context.Background(), id, "unhealthy", "x"); err != nil {
+		t.Fatal(err)
+	}
+	backup := filepath.Join(w.srv.cfg.BackupDir, "forge-1.db.gz")
+	if err := os.WriteFile(backup, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(backup, time.Unix(1234, 0), time.Unix(1234, 0)); err != nil {
+		t.Fatal(err)
+	}
+	expect("while unhealthy", `forge_apps{state="unhealthy"} 1`, "forge_last_backup_timestamp_seconds 1234")
 }

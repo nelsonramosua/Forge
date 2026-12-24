@@ -15,12 +15,14 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -49,6 +51,8 @@ type Server struct {
 	probes   map[int64]int
 	// routesStale is set while Caddy does not have the current routes.
 	routesStale atomic.Bool
+	// failures counts failed deployments for the alert. A gauge would also change when one is retried.
+	failures atomic.Int64
 }
 
 //go:embed static/index.html
@@ -1186,27 +1190,49 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	_, _ = fmt.Fprintln(w, "# HELP forge_deployments_total Deployments by state.")
-	_, _ = fmt.Fprintln(w, "# TYPE forge_deployments_total gauge")
-	for status, count := range deploymentCounts {
-		_, _ = fmt.Fprintf(w, "forge_deployments_total{status=%q} %d\n", status, count)
+	appHealth, err := s.store.AppHealth(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
 	}
-	_, _ = fmt.Fprintln(w, "# HELP forge_tasks_total Tasks by state.")
-	_, _ = fmt.Fprintln(w, "# TYPE forge_tasks_total gauge")
-	for status, count := range taskCounts {
-		_, _ = fmt.Fprintf(w, "forge_tasks_total{status=%q} %d\n", status, count)
-	}
-	routesInSync := 1
+	routesInSync := int64(1)
 	if s.routesStale.Load() {
 		routesInSync = 0
 	}
-	_, _ = fmt.Fprintln(w, "# HELP forge_routes_in_sync Whether Caddy has the current app routes.")
-	_, _ = fmt.Fprintln(w, "# TYPE forge_routes_in_sync gauge")
-	_, _ = fmt.Fprintf(w, "forge_routes_in_sync %d\n", routesInSync)
-	_, _ = fmt.Fprintln(w, "# HELP forge_agents_online Online worker agents.")
-	_, _ = fmt.Fprintln(w, "# TYPE forge_agents_online gauge")
-	_, _ = fmt.Fprintf(w, "forge_agents_online %d\n", len(agents))
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	writeMetric(w, "forge_deployments", "gauge", "Deployments by state.", "status", deploymentCounts)
+	writeMetric(w, "forge_deployment_failures_total", "counter", "Deployments that failed since the control plane started.", "", map[string]int64{"": s.failures.Load()})
+	writeMetric(w, "forge_apps", "gauge", "Apps by health.", "state", appHealth)
+	writeMetric(w, "forge_tasks", "gauge", "Tasks by state.", "status", taskCounts)
+	writeMetric(w, "forge_routes_in_sync", "gauge", "Whether Caddy has the current app routes.", "", map[string]int64{"": routesInSync})
+	writeMetric(w, "forge_agents_online", "gauge", "Online worker agents.", "", map[string]int64{"": int64(len(agents))})
+	if s.cfg.BackupDir != "" {
+		writeMetric(w, "forge_last_backup_timestamp_seconds", "gauge", "Time of the newest database backup, or 0.", "", map[string]int64{"": lastBackup(s.cfg.BackupDir)})
+	}
+}
+
+// writeMetric writes one metric with a value per label, or a single value if label is empty.
+func writeMetric(w io.Writer, name string, kind string, help string, label string, values map[string]int64) {
+	_, _ = fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, kind)
+	for _, key := range slices.Sorted(maps.Keys(values)) {
+		if label == "" {
+			_, _ = fmt.Fprintf(w, "%s %d\n", name, values[key])
+		} else {
+			_, _ = fmt.Fprintf(w, "%s{%s=%q} %d\n", name, label, key, values[key])
+		}
+	}
+}
+
+// lastBackup returns when the newest backup was finished. The backup job gives a file its final name only after checking it.
+func lastBackup(dir string) int64 {
+	files, _ := filepath.Glob(filepath.Join(dir, "forge-*.db.gz"))
+	var newest int64
+	for _, file := range files {
+		if info, err := os.Stat(file); err == nil {
+			newest = max(newest, info.ModTime().Unix())
+		}
+	}
+	return newest
 }
 
 func agentsWithTaskCapacity(agents []store.Agent, activeTasks map[string]int, maxTasks int) []store.Agent {
