@@ -115,6 +115,7 @@ static int run_stop_task(const struct agent_config *cfg, const struct task *task
 static void sleep_millis(long ms);
 static bool pause_millis(long ms);
 static bool is_commit_sha(const char *value);
+static double cpu_capacity(void);
 
 static volatile sig_atomic_t running = 1;
 /* The task being worked on, or 0. Heartbeats carry it to renew its lease. */
@@ -690,24 +691,44 @@ static long read_meminfo_kb(const char *key) {
     return value;
 }
 
-static double read_load_average(void) {
-    FILE *fp = fopen("/proc/loadavg", "r");
+/* Returns the CPUs in use since the last call that is at least a second old. The load average does not fit here: it also counts waiting processes and stays high for minutes. The caller holds metrics.mu. */
+static double measure_cpu_used(void) {
+    static unsigned long long last_total, last_idle;
+    static double used;
+    FILE *fp = fopen("/proc/stat", "r");
     if (!fp) {
-        return 0.0;
+        return used;
     }
-    double load = 0.0;
-    if (fscanf(fp, "%lf", &load) != 1) {
-        load = 0.0;
-    }
+    /* user nice system idle iowait irq softirq steal, in ticks since the start of the machine */
+    unsigned long long ticks[8] = {0};
+    int fields = fscanf(fp, "cpu %llu %llu %llu %llu %llu %llu %llu %llu", &ticks[0], &ticks[1], &ticks[2], &ticks[3],
+                        &ticks[4], &ticks[5], &ticks[6], &ticks[7]);
     fclose(fp);
-    return load;
+    if (fields != 8) {
+        return used;
+    }
+    unsigned long long total = 0;
+    for (int i = 0; i < 8; i++) {
+        total += ticks[i];
+    }
+    unsigned long long idle = ticks[3] + ticks[4];
+    double cpus = cpu_capacity();
+    if (total < last_total + (unsigned long long)(cpus * (double)sysconf(_SC_CLK_TCK))) {
+        return used;
+    }
+    /* iowait may decrease, so idle can go backwards a little. */
+    double idle_share = idle > last_idle ? (double)(idle - last_idle) / (double)(total - last_total) : 0.0;
+    used = idle_share < 1.0 ? cpus * (1.0 - idle_share) : 0.0;
+    last_total = total;
+    last_idle = idle;
+    return used;
 }
 
 static void refresh_metrics(void) {
     long total = read_meminfo_kb("MemTotal") * 1024;
     long available = read_meminfo_kb("MemAvailable") * 1024;
     pthread_mutex_lock(&metrics.mu);
-    metrics.cpu_used = read_load_average();
+    metrics.cpu_used = measure_cpu_used();
     metrics.memory_capacity = total;
     metrics.memory_used = total > available ? total - available : 0;
     pthread_mutex_unlock(&metrics.mu);
@@ -1629,7 +1650,7 @@ static void *metrics_server_thread(void *arg) {
         pthread_mutex_unlock(&metrics.mu);
 
         char *body = format_json(
-                    "# HELP forge_agent_cpu_used Load average reported by the agent.\n"
+                    "# HELP forge_agent_cpu_used CPUs in use on the worker.\n"
                     "# TYPE forge_agent_cpu_used gauge\n"
                     "forge_agent_cpu_used %.2f\n"
                     "# HELP forge_agent_memory_used_bytes Memory used on the worker.\n"

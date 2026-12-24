@@ -106,10 +106,10 @@ def install():
             {"id": name, "token_sha256": hashlib.sha256(token.encode()).hexdigest(), "address": address, "cpu": 64, "memory_bytes": 1 << 40, "admin_app": False}
             for name, token, address in (("test", AGENT, ADDRESS), ("rogue", ROGUE, "192.0.2.1"))
         ], handle)
-    # The scheduler counts the load average of the whole machine as used CPU, so a busy test host would never get a deployment.
-    with open("/etc/idle-loadavg", "w") as handle:
-        handle.write("0.00 0.00 0.00 1/100 1\n")
-    harness.override("forge-agent", "load", "BindReadOnlyPaths=/etc/idle-loadavg:/proc/loadavg")
+    # Deployments wait while a worker has no free CPU, so these tests must not depend on what else the host is doing. protocol.py checks the real measurement.
+    with open("/etc/idle-stat", "w") as handle:
+        handle.write("cpu 0 0 0 1000000 0 0 0 0 0 0\n")
+    harness.override("forge-agent", "idle", "BindReadOnlyPaths=/etc/idle-stat:/proc/stat")
 
 
 def start():
