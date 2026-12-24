@@ -14,7 +14,7 @@
    `curl -N -H "Authorization: Bearer $FORGE_ADMIN_TOKEN" http://CONTROL_PLANE:8080/api/v1/events`
 3. Check worker logs:
    `journalctl -u forge-agent -u forge-launcher -n 300 --no-pager`
-   `app isolation is unavailable` means the launcher is not running; its log says why. `after exceeding its memory limit` means `resources.memory` is too low.
+   `app isolation is unavailable` means the launcher is not running; its log says why. `after exceeding its memory limit` means `resources.memory` is too low; it applies to the build as well. `timed out` refers to `FORGE_BUILD_TIMEOUT`.
 4. Verify the app's `forge.yaml` has valid build commands, run command, port, health path, and resource limits.
 
 ## Recovery

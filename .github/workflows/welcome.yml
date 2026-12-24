@@ -75,7 +75,7 @@ jobs:
               '- reproduction steps or the exact command that failed',
               '- relevant logs with tokens, IPs, and secrets redacted',
               '- deployment target: local, AWS, or OCI',
-              '- the affected component, such as control-plane, forge-agent, forge-build-runner, Terraform, Ansible, or examples',
+              '- the affected component, such as control-plane, forge-agent, forge-launcher, Terraform, Ansible, or examples',
               '',
               'Useful links:',
               '',

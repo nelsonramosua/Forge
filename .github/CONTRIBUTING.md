@@ -21,7 +21,7 @@ Thanks for taking the time. This document covers how to set up a development env
 | Tool | Minimum version | Required for |
 |---|---|---|
 | Go | 1.21 | Control plane, exporter |
-| GCC | 11 | forge-agent, forge-build-runner |
+| GCC | 11 | forge-agent |
 | Rust | 1.85 | forge-launcher |
 | Docker | any | Container tests, including the e2e test |
 | Make | any | Build orchestration |
@@ -30,7 +30,7 @@ Thanks for taking the time. This document covers how to set up a development env
 | Terraform | 1.6 | Infra changes (optional) |
 | Ansible | 2.14 | Infra changes (optional) |
 
-Linux is required to build and run the agent and build runner — both use Linux-specific APIs (`cgroups v2`, `clone(2)` with namespace flags, `/proc`). The control plane and exporter build and run on macOS, but the full stack only works on Linux.
+Linux is required to build and run the agent and launcher — both use Linux-specific APIs (`cgroups v2`, `clone(2)` with namespace flags, `/proc`). The control plane and exporter build and run on macOS, but the full stack only works on Linux.
 
 ---
 
@@ -40,15 +40,14 @@ Linux is required to build and run the agent and build runner — both use Linux
 make build
 ```
 
-This produces five binaries under `bin/`:
+This produces four binaries under `bin/`:
 
 | Binary | Language | Description |
 |---|---|---|
 | `forge-control-plane` | Go | API server + scheduler |
 | `forge-exporter` | Go | Prometheus exporter bridge |
 | `forge-agent` | C11 | Worker agent |
-| `forge-build-runner` | C11 | Isolated build executor |
-| `forge-launcher` | Rust | Privileged app launcher |
+| `forge-launcher` | Rust | Runs builds and apps in isolation |
 
 To build individual targets:
 
@@ -65,12 +64,12 @@ make bin/forge-agent
 make test                  # go test ./... and cargo test
 go test -race ./...        # with race detector (recommended before opening a PR!)
 go vet ./...               # static analysis
-scripts/check-local.sh     # build + test + vet + race + smoke-runs bin/forge-build-runner
+scripts/check-local.sh     # build + test + vet + race + clippy
 scripts/check-iac.sh       # terraform fmt/validate + ansible syntax-check (requires optional tools)
 ```
 
 There are no C unit tests (yet).
-Correctness for the agent and build runner is covered by the container tests in `tests/container`; see `docs/testing.md`.
+Correctness for the agent is covered by the container tests in `tests/container`; see `docs/testing.md`.
 
 ---
 
@@ -124,7 +123,7 @@ The script needs Docker with privileged containers, cgroup v2 and Linux 6.5 or n
 
 4. **Fill in the PR template.** Pay particular attention to the `forge.yaml` compatibility section and the testing checklist.
 
-5. **CI must pass.** The workflow runs `make build`, `go test -race ./...`, `go vet ./...`, a `gcc -Werror` compile of both C binaries, `cargo clippy` and the container tests. A red CI is a blocker.
+5. **CI must pass.** The workflow runs `make build`, `go test -race ./...`, `go vet ./...`, a `gcc -Werror` compile of the agent, `cargo clippy` and the container tests. A red CI is a blocker.
 
 6. **One approval required** to merge. For security-sensitive changes (auth, secret handling, cgroup/namespace code), expect more scrutiny.
 

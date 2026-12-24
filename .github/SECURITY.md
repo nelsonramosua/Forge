@@ -10,7 +10,7 @@ Include as much detail as you can:
 
 - A description of the vulnerability and its impact
 - Steps to reproduce or a proof-of-concept (redact any real credentials)
-- Which component is affected (`forge-agent`, `control-plane`, `forge-build-runner`, Terraform, etc.)
+- Which component is affected (`forge-agent`, `control-plane`, `forge-launcher`, Terraform, etc.)
 - Your assessment of exploitability (requires valid agent token, requires `AllowLocalRepos=true`, etc.)
 
 I aim to acknowledge reports within **72 hours** and to provide a timeline for a fix within **7 days**.
@@ -23,7 +23,7 @@ The following are **in scope**:
 - HMAC verification of GitHub webhooks.
 - Secret encryption and key handling (`vault` package).
 - SSRF or path traversal via `FORGE_ALLOW_LOCAL_REPOS`.
-- Namespace or cgroup escape in `forge-build-runner` or `forge-launcher`.
+- Namespace or cgroup escape in `forge-launcher`.
 - Privilege escalation from the agent to the host.
 - Information disclosure via API responses or logs.
 

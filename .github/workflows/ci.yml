@@ -81,15 +81,6 @@ jobs:
               agent/src/forge_agent.c \
               agent/src/json_parser.c
 
-      - name: Compile forge-build-runner (strict)
-        run: |
-          gcc -std=c11 -Wall -Wextra -Werror -Wpedantic \
-              -Wformat=2 -Wformat-overflow=2 -Wformat-truncation=2 \
-              -Wstack-protector -fstack-protector-strong \
-              -D_FORTIFY_SOURCE=2 -O2 \
-              -o /tmp/forge-build-runner \
-              build-runner/src/forge_build_runner.c
-
       - name: cppcheck (agent)
         run: |
           cppcheck --error-exitcode=1 \
@@ -98,14 +89,6 @@ jobs:
             --std=c11 \
             agent/src/forge_agent.c \
             agent/src/json_parser.c
-
-      - name: cppcheck (build-runner)
-        run: |
-          cppcheck --error-exitcode=1 \
-            --enable=warning,portability,performance \
-            --suppress=missingIncludeSystem \
-            --std=c11 \
-            build-runner/src/forge_build_runner.c
 
   # 3. Rust: format, lint, test
   rust:
@@ -305,7 +288,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [e2e, isolation, lifecycle, fail_closed, trees]
+        suite: [e2e, isolation, lifecycle, fail_closed, trees, builds]
     steps:
       - uses: actions/checkout@v6
 

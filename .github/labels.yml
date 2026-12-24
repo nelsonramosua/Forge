@@ -70,9 +70,9 @@
   color: "#0052cc"
   description: "forge-agent runtime, task execution, or host integration"
 
-- name: "area: build-runner"
+- name: "area: launcher"
   color: "#0e8a16"
-  description: "forge-build-runner sandboxing, builds, or process launch"
+  description: "forge-launcher sandboxing, builds, or process launch"
 
 - name: "area: forge-yaml"
   color: "#bfdadc"

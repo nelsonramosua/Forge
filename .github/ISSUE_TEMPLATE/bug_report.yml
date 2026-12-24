@@ -31,7 +31,7 @@ body:
       options:
         - control-plane
         - forge-agent
-        - forge-build-runner
+        - forge-launcher
         - forge.yaml
         - Terraform / Ansible
         - observability

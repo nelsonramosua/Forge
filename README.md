@@ -54,24 +54,17 @@ GitHub
 │  │  - polls /api/v1/agents/{id}/tasks every 2s    │   │
 │  │  - streams stdout/stderr back to control plane │   │
 │  │  - health-checks deployed apps                 │   │
-│  │  - asks forge-launcher to run and stop apps    │   │
+│  │  - asks forge-launcher to build, run and stop  │   │
 │  │  - exposes Prometheus metrics via Unix socket  │   │
 │  └───────────────┬────────────────────────────────┘   │
-│                  │ fork+exec                          │
+│                  │ Unix socket                        │
 │  ┌───────────────▼────────────────────────────────┐   │
-│  │  forge-build-runner  (C11)                     │   │
-│  │  - cgroups v2: memory.max + cpu.max            │   │
-│  │  - Linux namespaces: user + PID + mount        │   │
-│  │  - execvp() the build command                  │   │
-│  └────────────────────────────────────────────────┘   │
-│                                                       │
-│  ┌────────────────────────────────────────────────┐   │
 │  │  forge-launcher  (Rust, root, no network)      │   │
 │  │  - one UID, cgroup and namespaces per app      │   │
 │  │  - owns deployment trees and app output        │   │
 │  └───────────────┬────────────────────────────────┘   │
 │                  │ clone3                             │
-│  App processes (own UID, bound to $PORT)              │
+│  Builds and apps (own UID; apps bound to $PORT)       │
 └───────────────────────────┬───────────────────────────┘
                             │ private IP:port
                             ▼
@@ -128,15 +121,11 @@ deployments row: status=pending
     │  claim task (SELECT … FOR UPDATE via SQLite transaction)
     │  forge-launcher prepare: new empty tree
     │  git clone / git fetch + checkout commit SHA
-    │  for each build command:
-    │    fork forge-build-runner
-    │      -> mkdir /sys/fs/cgroup/forge/build-{id}-{i}
-    │      -> write memory.max + cpu.max
-    │      -> clone(CLONE_NEWUSER|CLONE_NEWPID|CLONE_NEWNS)
-    │      -> write uid_map, gid_map (unprivileged root in ns)
-    │      -> execvp /bin/sh -lc "{command}"
-    │    stream stdout/stderr -> POST /api/v1/tasks/{id}/events
     │  forge-launcher handoff: tree -> app UID, commit SHA recorded
+    │  for each build command:
+    │    forge-launcher build: /bin/sh -lc "{command}"
+    │      as the app UID, in a cgroup and namespaces, with a deadline
+    │    poll output -> POST /api/v1/tasks/{id}/events
     │
     ▼ POST /api/v1/tasks/{id}/complete  status=succeeded
     │  control plane: create task: type=run
@@ -195,26 +184,15 @@ A single-process, poll-driven worker. Key design points:
 
 - **HTTP client**: hand-rolled over raw TCP sockets (`connect_tcp` -> `SO_RCVTIMEO`/`SO_SNDTIMEO` 30s). No libcurl dependency.
 - **JSON parser**: custom recursive-descent parser (`json_parser.c/h`) with typed tree (`JSON_OBJECT`, `JSON_ARRAY`, `JSON_STRING`, `JSON_NUMBER`, `JSON_BOOL`, `JSON_NULL`), correct UTF-16 surrogate pair handling, and `json_value_as_string` that returns `false` on truncation.
-- **Task execution**: `run_build_task` forks `forge-build-runner` per build command and streams output via pipe. Every child gets an explicit environment, never the agent's own, and inherits no descriptors. `run_app_task` asks `forge-launcher` to start the app.
-- **Build timeout**: `FORGE_BUILD_TIMEOUT` seconds; implemented with `poll()` + `CLOCK_MONOTONIC` loop, `SIGKILL` on expiry.
+- **Task execution**: git is the only program the agent starts. It gets an explicit environment, never the agent's own, inherits no descriptors and only runs before the first build command. `forge-launcher` runs build commands and apps.
+- **Timeouts**: `FORGE_BUILD_TIMEOUT` limits a whole build and is enforced by the launcher, which kills the cgroup. `FORGE_GIT_TIMEOUT` limits each git command, including its helpers.
 - **Health checks**: plain TCP connect + raw HTTP/1.1 GET to `127.0.0.1:{port}{path}`, counted only while the launcher reports the app itself as running.
-- **App logs**: `app_log_thread` polls the launcher, which buffers 64 KiB per app and drops the oldest output, so a slow control plane never blocks an app.
+- **Logs**: `app_log_thread` polls the launcher, which buffers 64 KiB per deployment. Apps never wait: the oldest output is dropped. Builds do wait, so their output is complete.
 - **Metrics**: Unix socket HTTP server (`SOCK_STREAM`, `AF_UNIX`) serves Prometheus text format; `chmod 0660` on socket path.
 
 ### Launcher (`launcher/`, Rust)
 
-The only privileged component on a worker. It accepts one bounded JSON request per connection on a Unix socket, only from the agent, and never a path. Each app runs as UID `1000000000 + deployment ID` in its own PID, mount, IPC and UTS namespaces and its own cgroup (`memory.max`, no swap, `cpu.max`, `pids.max`), without capabilities, and sees no other deployment's files. If any step is unavailable the deploy fails; there is no unisolated mode. Apps stop when the launcher stops and survive an agent restart. Requires cgroup v2, systemd and Linux 6.5 or newer. Design and limits: [`docs/adr/forge-launcher.md`](docs/adr/forge-launcher.md).
-
-### Build runner (`build-runner/src/forge_build_runner.c`, C11)
-
-Invoked by the agent as a subprocess per build command.
-
-1. Creates `/sys/fs/cgroup/forge/{name}`, writes `memory.max` and `cpu.max`.
-2. `clone(CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNS | SIGCHLD)` — creates child in new user, PID, and mount namespace.
-3. Parent writes `uid_map` and `gid_map` (`0 {host-uid} 1`) and writes `deny` to `setgroups`.
-4. Sends sync byte to child via pipe; child `chdir`s and `execvp`s the command.
-5. Parent attaches child PID to cgroup, then `waitpid`s.
-6. The agent always passes `--require-isolation`, so a build fails if namespaces are unavailable.
+The only privileged component on a worker. It accepts one bounded JSON request per connection on a Unix socket, only from the agent, and never a path. Each app, and each command of its build, runs as UID `1000000000 + deployment ID` in its own PID, mount, IPC and UTS namespaces and its own cgroup (`memory.max`, no swap, `cpu.max`, `pids.max`), without capabilities, and sees no other deployment's files. If any step is unavailable the deploy fails; there is no unisolated mode. Apps stop when the launcher stops and survive an agent restart. Requires cgroup v2, systemd and Linux 6.5 or newer. Design and limits: [`docs/adr/forge-launcher.md`](docs/adr/forge-launcher.md).
 
 ### Reverse proxy (Caddy)
 
@@ -273,7 +251,7 @@ run:
   port: 8000              # must be >= 1024; $PORT env var is injected at runtime
 
 resources:
-  memory: 256M            # cgroup memory.max (K/Ki/M/Mi/G/Gi)
+  memory: 256M            # cgroup memory.max (K/Ki/M/Mi/G/Gi), for the build too
   cpu: 0.5                # cgroup cpu.max quota (cpu cores)
 
 health:
@@ -388,8 +366,8 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_AGENT_APP_ROOT` | — | `/var/lib/forge-apps` | Control plane, agent and launcher: deployment trees; every parent must be writable only by root, and both worker units need a matching `ReadWritePaths` |
 | `FORGE_LAUNCHER_SOCKET` | — | `/run/forge-launcher/launcher.sock` | Agent and launcher: Unix socket |
 | `FORGE_AGENT_USER` | — | `forge` | Launcher: the only user allowed to connect |
-| `FORGE_RUNNER_PATH` | — | `./bin/forge-build-runner` | Agent: path to build runner binary |
-| `FORGE_BUILD_TIMEOUT` | — | `0` (disabled) | Agent: max build time in seconds |
+| `FORGE_BUILD_TIMEOUT` | — | `1800` | Agent: max time for all build commands, in seconds |
+| `FORGE_GIT_TIMEOUT` | — | `300` | Agent: max time per git command, in seconds |
 | `FORGE_AGENT_POLL_SECONDS` | — | `2` | Agent: task poll interval |
 | `FORGE_METRICS_SOCKET` | — | `/tmp/forge-agent-metrics.sock` | Agent: Unix socket for worker metrics |
 | `FORGE_EXPORTER_ADDR` | — | `:9108` | Exporter listen address |
@@ -450,8 +428,6 @@ Forge/
 ├── agent/src/
 │   ├── forge_agent.c       # C11 worker agent
 │   └── json_parser.c/h     # custom JSON parser
-├── build-runner/src/
-│   └── forge_build_runner.c # C11 build runner (cgroups + namespaces)
 ├── cmd/forge-exporter/
 │   └── main.go             # Prometheus exporter (Unix socket -> HTTP)
 ├── control-plane/
@@ -463,7 +439,7 @@ Forge/
 │       ├── server/         # HTTP handlers, scheduler, SSE hub
 │       ├── store/          # SQLite store + schema
 │       └── vault/          # AES-256-GCM encryption
-├── launcher/               # Rust launcher that isolates runtime apps + systemd unit
+├── launcher/               # Rust launcher that isolates builds and apps + systemd unit
 ├── tests/container/        # isolation, lifecycle and e2e tests with real units
 ├── examples/
 │   ├── forge-admin/        # Python stdlib admin console for Forge
@@ -498,7 +474,7 @@ Forge/
 
 ## Contributing
 
-Contributions are welcome. Forge has automated checks for the Go control plane, the C agent/build runner, infrastructure, shell scripts, security scans, example `forge.yaml` files, and local smoke coverage.
+Contributions are welcome. Forge has automated checks for the Go control plane, the C agent, the Rust launcher, infrastructure, shell scripts, security scans, example `forge.yaml` files, and local smoke coverage.
 
 ### Automated Checks
 

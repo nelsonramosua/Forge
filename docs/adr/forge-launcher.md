@@ -1,6 +1,6 @@
-# ADR: isolate runtime apps with `forge-launcher`
+# ADR: isolate builds and apps with `forge-launcher`
 
-Status: accepted. Scope: runtime apps, clean child environments, tree handling. Not in scope: builds under their own UID, replacing `forge-build-runner`, Ansible, release packaging, migration of existing apps.
+Status: accepted. Scope: builds, runtime apps, clean child environments, tree handling. Not in scope: Ansible, release packaging, migration of existing apps.
 
 Evidence labels: **[M]** measured in an Ubuntu 22.04 container (systemd 249, cgroup v2, WSL2 kernel 6.18); **[I]** inferred from code or documentation.
 
@@ -10,46 +10,47 @@ Apps run as children of `forge-agent` with its UID, namespaces and environment. 
 
 ## Decision
 
-`forge-launcher` is a single-threaded Rust service (crate `nix`, with `libc` where it has no wrapper) that runs as root with a reduced capability set. It alone creates deployment directories, changes ownership, creates cgroups and starts apps. The agent keeps git, builds, health checks and all control-plane traffic. Any failed step fails the task; there is no unisolated fallback.
+`forge-launcher` is a single-threaded Rust service (crate `nix`, with `libc` where it has no wrapper) that runs as root with a reduced capability set. It alone creates deployment directories, changes ownership, creates cgroups and starts builds and apps. The agent keeps git, health checks and all control-plane traffic. Any failed step fails the task; there is no unisolated fallback.
 
 ### Requests
-- Unix `SOCK_SEQPACKET` socket, `root:forge` `0660`. One bounded JSON message per request, unknown fields rejected. Operations: `prepare`, `handoff`, `run`, `status`, `logs`, `stop`.
+- Unix `SOCK_SEQPACKET` socket, `root:forge` `0660`. One bounded JSON message per request, unknown fields rejected. Operations: `prepare`, `handoff`, `build`, `run`, `status`, `logs`, `stop`.
 - Requests carry an app name, a numeric deployment ID, a SHA, a command, limits and environment, never a path. The launcher builds every path itself.
-- **A matching UID is not enough:** a build also connects as `forge`. The launcher takes `SO_PEERCRED` plus `SO_PEERPIDFD` and requires the peer's `uid_map` to be the initial user namespace. In the prototype the agent-like peer was accepted, a build was rejected, and an app UID could not open the socket **[M]**.
-- The agent opens one connection per request and marks every descriptor close-on-exec. Builds currently inherit agent descriptors **[M]**, and an inherited launcher connection would bypass the peer check.
+- **A matching UID is not enough:** a process in a user namespace can also appear as `forge`. The launcher takes `SO_PEERCRED` plus `SO_PEERPIDFD` and requires the peer's `uid_map` to be the initial user namespace. The agent user was accepted, the same user in another user namespace rejected, and builds and apps could not open the socket **[M]**.
+- The agent opens one connection per request and marks every descriptor close-on-exec. An inherited launcher connection would bypass the peer check.
 - **Minimum kernel: 6.5** (first with `SO_PEERPIDFD`, which removes the PID-reuse race). Older kernels: the launcher exits with a clear error.
 
 ### UIDs and files
 - UID = 1,000,000,000 + deployment ID **[M]**. It is unique, never reused and needs no registry; IDs outside the range are refused.
 - Layout under `/var/lib/forge-apps`, whose parents only root can write to (`/var/lib/forge-agent` belongs to the agent), with the same path during build and runtime so virtualenvs keep working:
 
-| Path | Owner during build | Owner afterwards |
+| Path | Owner during checkout | Owner afterwards |
 |---|---|---|
 | `apps/<name>/<id>/` | root | root |
-| `<id>/src`, `<id>/home` | `forge` | app UID, `0700` |
+| `<id>/src`, `<id>/home`, `<id>/tmp` | `forge` | app UID, `0700` |
 | `<id>/revision` (commit SHA) | root, `0600` | root, `0600` |
 
-- `prepare` stops anything left from that deployment, deletes its tree and creates a new one, so a retry never reuses a tree. The agent then clones, checks out and calls `handoff` after the last build command. `succeeded` is reported only after `handoff`.
-- `handoff` walks by directory descriptor without following symlinks. It checks **before any `chown`** that all hard links of a file are inside `src` and `home` and refuses otherwise: a link to an outside file did change that file's owner in the prototype **[M]**.
+- `prepare` stops anything left from that deployment, deletes its tree and creates a new one, so a retry never reuses a tree. The agent then clones, checks out and calls `handoff` before the first build command, so code from the repository never runs as `forge` and git never runs on a tree a build has touched.
+- `handoff` walks by directory descriptor without following symlinks. It checks **before any `chown`** that all hard links of a file are inside these directories and refuses otherwise: a link to an outside file did change that file's owner in the prototype **[M]**.
 - `prepare`, `handoff` and removal run in a helper process, so a huge or hostile tree cannot stall or crash the launcher. Trees deeper than 200 directories or with more than 2 million entries are refused; removal works at any depth **[M]**.
 - `run` compares the requested SHA with `revision` and fails if it is missing or different. This proves which commit was checked out, not that the build left the sources unmodified.
 - `stop` deletes the tree after the processes are gone. Rollback already creates a new deployment and rebuilds **[I]**.
 
 ### Environments
-Each child gets an explicit allowlist: git (`PATH`, `LANG`, `HOME`, askpass variables, with global and system git config disabled), build (`PATH`, `LANG`, `HOME=<id>/home`), runtime (the same plus `PORT` and the app's declared secrets).
+Each child gets an explicit allowlist: git (`PATH`, `LANG`, `HOME`, askpass variables, with global and system git config disabled), build (`PATH`, `LANG`, `HOME=<id>/home`, no secrets), runtime (the same plus `PORT` and the app's declared secrets).
 
-### Isolation of an app
+### Isolation of an app or build command
 - Own PID, mount, IPC and UTS namespaces; no capabilities, `no_new_privs`, empty supplementary groups. No user namespace: distinct host UIDs already separate the apps.
 - New `/proc` and message queues, private `/tmp` and `/dev/shm`, own session keyring, read-only system, and only its own directory visible under `apps/` **[M]**.
-- Cgroup per app: `memory.max`, `memory.swap.max=0`, `memory.oom.group=1`, `cpu.max`, `pids.max=512`. Without the swap limit an app would spill into the workers' swapfile. An app over its limit was killed while the other kept running, throttled at `20000 100000` **[M]**.
+- Cgroup per app: `memory.max`, `memory.swap.max=0`, `memory.oom.group=1`, `cpu.max`, `pids.max` (512, builds 2048). Without the swap limit an app would spill into the workers' swapfile. An app over its limit was killed while the other kept running, throttled at `20000 100000` **[M]**.
 - **Network namespace: deferred.** Agent and control plane probe the app on its host port; a private namespace needs forwarding first. Apps therefore share loopback and abstract sockets and can reach each other's ports.
 - **Metadata:** app cgroups live in the launcher unit's delegated subtree, so its `IPAddressDeny` covers them. The endpoint answered outside the unit and not from an app **[M]**.
 
 ### Lifecycle
 - The app is a direct child of the launcher, behind a minimal PID 1 that reaps orphans; when the app exits, the kernel kills the rest of its PID namespace. The launcher waits on a pidfd and logs the exit status. The agent asks for `status` around each health probe: today a dead app is reported healthy if another process answers on its port **[M]**. If the checks fail, the agent calls `stop`, so no process is left behind.
 - **Logs:** the launcher always drains app output into a 64 KiB ring per app, dropping the oldest data, and the agent polls `logs`. An app never blocks on output. Today a hung control plane freezes apps that log, because the agent stops reading their pipe **[M]**. Handing the pipe to the agent was rejected for the same reason.
+- **Builds:** each command is a separate process tree with the app's limits. All commands share one deadline (default 30 minutes), which the launcher enforces with `cgroup.kill`, also after an agent crash **[M]**. Build output is never dropped; the build waits instead **[M]**. A build gets a `/tmp` on disk, because tmpfs would count towards its memory limit.
 - **Stop:** `cgroup.kill`, then wait for `populated 0`, then report success.
-- **Agent restarts:** apps keep running, since they belong to the launcher's unit, and the agent resumes polling `logs` **[M]**.
+- **Agent restarts:** apps keep running, since they belong to the launcher's unit, and the agent resumes polling `logs`. A build in progress is stopped and reported as failed **[M]**.
 - **Launcher stops or crashes:** systemd kills the whole unit cgroup. On SIGTERM it gives apps 4 s and then kills them; the unit sets `TimeoutStopSec=6`. No process was left after a restart or a SIGKILL **[M]**. The existing health reconciliation then marks the deployments `failed`; its automatic retry rebuilds them **[I]**.
 
 ### Privileges
@@ -71,6 +72,6 @@ Six capabilities. Removing any one broke the step shown **[M]**:
 `scripts/e2e-local.sh` runs agent and launcher inside a disposable privileged container. Running apps without root is no longer supported.
 
 ## Remaining risks
-- Builds still run as `forge`. A build can write to anything that UID owns while it runs: its own tree, the agent's private `/tmp` and the agent's home, which is no longer read. Trees already handed over are out of reach.
-- Build limits are still not applied, since `forge-build-runner` cannot create cgroups under the agent unit.
-- Both of these close when builds move into the launcher (next branch).
+- Builds and apps share the network of the worker.
+- Git still runs as `forge` with the agent's access, on content from an allowed repository.
+- The launcher is privileged, and a kernel bug reachable from an app would bypass all of this.

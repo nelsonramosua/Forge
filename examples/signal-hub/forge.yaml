@@ -7,8 +7,8 @@ run:
   command: ./signal-hub
   port: 8000
 resources:
-  memory: 128M
-  cpu: 0.3
+  memory: 512M # the Go compiler needs it; the app itself uses far less
+  cpu: 1
 health:
   path: /healthz
   interval: 3s

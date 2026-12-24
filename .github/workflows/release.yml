@@ -97,15 +97,9 @@ jobs:
             agent/src/forge_agent.c \
             agent/src/json_parser.c
 
-          $CC -std=c11 -Wall -Wextra -Werror -Wpedantic \
-            -Wformat=2 -Wstack-protector -fstack-protector-strong \
-            -D_FORTIFY_SOURCE=2 -O2 \
-            -o bin/forge-build-runner \
-            build-runner/src/forge_build_runner.c
-
       - name: Verify binaries run
         run: |
-          file bin/forge-control-plane bin/forge-exporter bin/forge-agent bin/forge-build-runner
+          file bin/forge-control-plane bin/forge-exporter bin/forge-agent
           timeout 5s ./bin/forge-control-plane --version
           timeout 5s ./bin/forge-exporter --version
 
@@ -115,8 +109,7 @@ jobs:
           tar -czf "$ARCHIVE" -C bin \
             forge-control-plane \
             forge-exporter \
-            forge-agent \
-            forge-build-runner
+            forge-agent
           echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
 
       - name: Compute checksum
@@ -215,4 +208,4 @@ jobs:
           tar -xzf "$ARCHIVE"
           timeout 5s ./forge-control-plane --version
           timeout 5s ./forge-exporter --version
-          file forge-agent forge-build-runner
+          file forge-agent

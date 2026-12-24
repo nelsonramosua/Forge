@@ -21,8 +21,8 @@ flowchart LR
         LAUNCH["forge-launcher (Rust)<br>UID - cgroup - namespaces per app<br>deployment trees - app output"]
         APP["App Process<br>own UID, no capabilities<br>binds $PORT<br>env from vault"]
         AGT["forge-agent (C11)<br>long-poll tasks<br>heartbeat - log streaming<br>health checks"]
-        RUNNER["forge-build-runner (C11)<br>cgroups v2<br>memory.max - cpu.max<br>namespaces - execvp"]
-        CG["Linux Isolation<br>cgroups - PID ns<br>mount ns - user ns<br>non-root runtime target"]
+        RUNNER["Build commands<br>app UID, no capabilities<br>limits and deadline"]
+        CG["Linux Isolation<br>cgroups - PID ns<br>mount ns - IPC ns<br>non-root runtime target"]
         SOCK["Unix Socket Metrics<br>/run/forge-agent/metrics.sock"]
         EXP["forge-exporter<br>Unix socket -> HTTP :9108"]
         FS["App Workspace<br>git clone checkout<br>build artifacts<br>per-deployment dir"]
@@ -48,10 +48,9 @@ flowchart LR
     VAULT <--> DB
     RETRY <--> DB
     CADCLI <--> DB
-    AGT -- build task --> RUNNER
-    RUNNER --> CG & FS
-    AGT -- run - stop - logs --> LAUNCH
-    LAUNCH --> APP & CG
+    RUNNER --> FS
+    AGT -- build - run - stop - logs --> LAUNCH
+    LAUNCH --> RUNNER & APP & CG
     AGT --> SOCK
     SOCK --> EXP
     APP --> FS
