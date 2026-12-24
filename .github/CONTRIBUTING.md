@@ -22,6 +22,8 @@ Thanks for taking the time. This document covers how to set up a development env
 |---|---|---|
 | Go | 1.21 | Control plane, exporter |
 | GCC | 11 | forge-agent, forge-build-runner |
+| Rust | 1.85 | forge-launcher |
+| Docker | any | Container tests, including the e2e test |
 | Make | any | Build orchestration |
 | Python 3 | 3.9 | e2e test script (uses stdlib only) |
 | OpenSSL | any | Generating test credentials |
@@ -38,7 +40,7 @@ Linux is required to build and run the agent and build runner — both use Linux
 make build
 ```
 
-This produces four binaries under `bin/`:
+This produces five binaries under `bin/`:
 
 | Binary | Language | Description |
 |---|---|---|
@@ -46,6 +48,7 @@ This produces four binaries under `bin/`:
 | `forge-exporter` | Go | Prometheus exporter bridge |
 | `forge-agent` | C11 | Worker agent |
 | `forge-build-runner` | C11 | Isolated build executor |
+| `forge-launcher` | Rust | Privileged app launcher |
 
 To build individual targets:
 
@@ -59,27 +62,27 @@ make bin/forge-agent
 ## Running the test suite
 
 ```sh
-make test                  # go test ./...
+make test                  # go test ./... and cargo test
 go test -race ./...        # with race detector (recommended before opening a PR!)
 go vet ./...               # static analysis
 scripts/check-local.sh     # build + test + vet + race + smoke-runs bin/forge-build-runner
 scripts/check-iac.sh       # terraform fmt/validate + ansible syntax-check (requires optional tools)
 ```
 
-There are no C unit tests (yet). 
-Correctness for the agent and build runner is covered by the end-to-end test below.
+There are no C unit tests (yet).
+Correctness for the agent and build runner is covered by the container tests in `tests/container`; see `docs/testing.md`.
 
 ---
 
 ## End-to-end local test
 
-`scripts/e2e-local.sh` starts a real control plane and agent in the background, creates a minimal Python app in a temp git repo, fires a signed webhook, and waits for the deployment to reach `status=running` and respond to a health check.
+`scripts/e2e-local.sh` starts the real control plane, agent and launcher in a disposable container, fires a signed webhook, waits for the deployment to reach `status=running`, checks the app and stops it.
 
 ```sh
 scripts/e2e-local.sh
 ```
 
-The script requires cgroups v2 to be available and mounted at `/sys/fs/cgroup`. It will fail on macOS or inside most CI environments that don't grant cgroup access (which is why the CI workflow skips it and runs only the unit tests and build checks).
+The script needs Docker with privileged containers, cgroup v2 and Linux 6.5 or newer. CI runs it together with the other container tests.
 
 ---
 
@@ -121,7 +124,7 @@ The script requires cgroups v2 to be available and mounted at `/sys/fs/cgroup`. 
 
 4. **Fill in the PR template.** Pay particular attention to the `forge.yaml` compatibility section and the testing checklist.
 
-5. **CI must pass.** The workflow runs `make build`, `go test -race ./...`, `go vet ./...`, and a `gcc -Werror` compile of both C binaries. A red CI is a blocker.
+5. **CI must pass.** The workflow runs `make build`, `go test -race ./...`, `go vet ./...`, a `gcc -Werror` compile of both C binaries, `cargo clippy` and the container tests. A red CI is a blocker.
 
 6. **One approval required** to merge. For security-sensitive changes (auth, secret handling, cgroup/namespace code), expect more scrutiny.
 
