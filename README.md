@@ -16,7 +16,7 @@ Think of it as a stripped-down Render or Fly.io that you own entirely: one serve
    - Starts the application process.
    - Runs health checks to confirm it is live.
    - Updates the reverse proxy so traffic reaches it at `your-app.yourdomain.com`.
-4. Logs stream in real time. If the health checks fail, Forge marks the deployment failed, records retry state, and rolls back the route to the last healthy deployment when one exists.
+4. Logs stream in real time. If the health checks fail, Forge marks the deployment failed, stops what is left of it and tries again up to three times. The previous version keeps serving until the new one is healthy.
 
 Forge also exposes a public status page at `/`, a public aggregate status endpoint at `/api/v1/status`, and a reserved `admin` subdomain for the bundled admin console example in `examples/forge-admin`.
 
@@ -147,14 +147,14 @@ deployments row: status=pending
     │    POST http://127.0.0.1:2019/load  (Caddy JSON config)
     │    add route: {app}.{base-domain} -> {worker-ip}:{port}
     │    deployment -> status=running
-    │    if previous deployment existed -> restore its route on failure
+    │    the previous deployment stops only after Caddy has the new route
     │
     ▼ SSE event published to all /api/v1/events subscribers
     │
     ▼ app is live at https://{app}.{base-domain}
 ```
 
-If health checks fail or the app exits: the launcher kills the whole cgroup, the agent reports `failed`, control plane rolls back the Caddy route to the previous running deployment.
+If health checks fail or the app exits: the launcher kills the whole cgroup, and the agent reports `failed` if this happens before the app is live. The previous deployment keeps its route in that case. A live app fails after three failed probes in a row, and a retry starts it again.
 
 Manual deployments use the same manifest parsing and scheduling path. `POST /api/v1/deployments` validates the repo and branch, resolves HEAD inside the control plane when no commit is supplied, parses `forge.yaml`, creates a pending deployment, and returns the resolved deployment view. Rollbacks create a new deployment from the selected deployment's stored `repo_url` and `commit_sha`, then re-parse `forge.yaml` at that commit.
 
@@ -173,7 +173,13 @@ Manual deployments use the same manifest parsing and scheduling path. `POST /api
 | `forgeyaml` | `gopkg.in/yaml.v3` parser with `KnownFields(true)` + full validation |
 | `config` | Env-var loader; startup fails closed if any required secret is missing |
 
-The control plane scheduler now also sweeps stale deployments and tasks, records health observations for running deployments, and keeps retry state for retryable failures so the latest failed deployment can be requeued safely.
+Every change of state is one SQLite transaction: it updates the deployment, closes its task and creates the next one or a stop. These rules follow:
+
+- A deployment that fails, is cancelled or is replaced gets a stop task if anything was started for it. A stop is repeated until the agent confirms it, and a retry waits for it.
+- Only a confirmed stop leaves the state `stopping`, so an app that was stopped does not come back by itself.
+- A new deployment cancels older ones of the same app that are not live yet. Only the newest deployment of an app can be retried; use rollback for the others.
+- An agent asks for work only when it has none. Tasks it had started before a crash therefore fail, and stops go back to its queue, as soon as it is back.
+- Every 30 seconds the control plane probes the running apps and compares the routes in Caddy with its own state. While something is wrong it does so every 5 seconds. The metric `forge_routes_in_sync` is `0` while Caddy cannot be updated.
 
 The scheduler runs as a goroutine on a 2-second ticker. It selects pending deployments, scores online agents by `free_cpu + free_memory_GB`, and assigns the highest-scoring one that meets the resource requirements. The task poll endpoint uses long-polling (25s default) so agents get work within milliseconds of it being created.
 
@@ -325,8 +331,8 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `GET` | `/api/v1/deployments` | admin | List recent deployments (last 100) |
 | `POST` | `/api/v1/deployments` | admin | Trigger a manual deployment from an allowed repo/branch |
 | `POST` | `/api/v1/deployments/{id}/rollback` | admin | Create a new deployment from a previous deployment commit |
-| `POST` | `/api/v1/deployments/{id}/retry` | admin | Requeue a failed or stopped deployment |
-| `DELETE` | `/api/v1/deployments/{id}` | admin | Cancel pending work or stop a running deployment |
+| `POST` | `/api/v1/deployments/{id}/retry` | admin | Requeue the newest deployment of an app if it failed or was stopped; `409` while its old process still has to stop |
+| `DELETE` | `/api/v1/deployments/{id}` | admin | Stop a deployment in any state, including its retries; `202` until the worker confirms |
 | `PUT` | `/api/v1/apps/{app}/secrets/{key}` | admin | Encrypt and store a secret; before the first deployment, send `repo` too |
 | `DELETE` | `/api/v1/apps/{app}` | admin | Release an app name and delete its secrets; the app must be stopped |
 | `GET` | `/api/v1/apps/{app}/secrets` | admin | List secret key names (not values) |
@@ -366,8 +372,7 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_ONLINE_WINDOW` | — | `15s` | How long an agent counts as online after a heartbeat; at least `10s`, because agents send one every 5 s |
 | `FORGE_SCHEDULER_TICK` | — | `2s` | Scheduler polling interval |
 | `FORGE_TASK_POLL_TIMEOUT` | — | `25s` | How long a request for work waits; at most `50s` |
-| `FORGE_DEPLOYMENT_LEASE_TIMEOUT` | — | `15m` | Time without a sign of life after which a deployment fails; heartbeats renew it while an agent works on it |
-| `FORGE_TASK_LEASE_TIMEOUT` | — | `15m` | The same for a single task |
+| `FORGE_TASK_LEASE_TIMEOUT` | — | `15m` | Time without a sign of life after which a task fails; heartbeats renew it while an agent works on it, and it does not run while a deployment waits for a free worker |
 | `FORGE_APP_PORT_START` | — | `20000` | Start of app port range |
 | `FORGE_APP_PORT_END` | — | `39999` | End of app port range |
 | `FORGE_ALLOW_LOCAL_REPOS` | — | `false` | Test-only local repository clone support |

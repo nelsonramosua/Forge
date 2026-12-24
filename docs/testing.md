@@ -38,6 +38,7 @@ The other container tests use a fake control plane and can run at the same time:
 tests/container/run.sh isolation.py    # apps and hostile builds try to reach tokens, secrets, files and processes
 tests/container/run.sh lifecycle.py    # limits, logs, stop, agent and launcher restarts
 tests/container/run.sh builds.py       # build limits, timeouts, output, agent crash
+tests/container/run.sh state.py        # updates, cancels, killed agent and control plane, crashed app
 tests/container/run.sh protocol.py     # heartbeats, lost reports, damaged responses, limits
 tests/container/run.sh trees.py        # hostile and large trees, state that must not pass between apps
 tests/container/run.sh fail_closed.py  # refused requests, and hosts without cgroups, namespaces or a recent kernel
@@ -93,3 +94,11 @@ ssh ubuntu@CONTROL_PLANE_PUBLIC_IP 'curl -fsS http://WORKER_PRIVATE_IP:9108/metr
 - Unsigned webhook: request should return `401`.
 - Repo not in the effective allowlist (`FORGE_ALLOWED_REPOS` plus admin-managed allowed repos): request should return `403`.
 - Unsafe commit SHA such as `--help`: request should return `400`.
+
+## Real Caddy
+
+The route test needs a Caddy binary and is skipped without one. It uses ports 22019 and 22080 on loopback:
+
+```sh
+FORGE_TEST_CADDY="$(command -v caddy)" go test -count=1 ./control-plane/internal/proxy
+```
