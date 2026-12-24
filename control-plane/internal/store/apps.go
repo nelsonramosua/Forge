@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"database/sql"
-	_ "embed"
 	"errors"
 	"strings"
 	"time"
@@ -15,9 +14,6 @@ var (
 	ErrAppActive        = errors.New("this app still has active deployments; stop them first")
 	ErrAlreadyDelivered = errors.New("this webhook was already processed")
 )
-
-//go:embed migrations/006_apps.sql
-var appsMigrationSQL string
 
 // AppOwner returns the repository that owns an app name.
 func (s *Store) AppOwner(ctx context.Context, name string) (string, bool, error) {

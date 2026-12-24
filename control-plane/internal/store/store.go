@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	_ "embed"
 	_ "modernc.org/sqlite"
 )
 
@@ -150,27 +149,7 @@ func Open(path string) (*Store, error) {
 	db.SetMaxIdleConns(4)
 
 	s := &Store{db: db}
-	if _, err := s.db.ExecContext(context.Background(), schemaSQL); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if _, err := s.db.ExecContext(context.Background(), repoCredentialsMigrationSQL); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if _, err := s.db.ExecContext(context.Background(), observabilityMigrationSQL); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if _, err := s.db.ExecContext(context.Background(), deploymentRetryMigrationSQL); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if _, err := s.db.ExecContext(context.Background(), allowedReposMigrationSQL); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if _, err := s.db.ExecContext(context.Background(), appsMigrationSQL); err != nil {
+	if err := s.migrate(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -187,6 +166,8 @@ func sqliteDSN(path string) string {
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
+	// Every transaction writes. Taking the write lock at the start keeps what it reads valid until it commits.
+	q.Set("_txlock", "immediate")
 	u.RawQuery = q.Encode()
 	return u.String()
 }
@@ -1169,18 +1150,3 @@ func parseTime(value string) time.Time {
 func timestamp(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
-
-//go:embed migrations/001_initial_schema.sql
-var schemaSQL string
-
-//go:embed migrations/002_repo_credentials.sql
-var repoCredentialsMigrationSQL string
-
-//go:embed migrations/003_observability.sql
-var observabilityMigrationSQL string
-
-//go:embed migrations/004_deployment_retry_state.sql
-var deploymentRetryMigrationSQL string
-
-//go:embed migrations/005_allowed_repos.sql
-var allowedReposMigrationSQL string

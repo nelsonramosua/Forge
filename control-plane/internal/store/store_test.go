@@ -377,3 +377,29 @@ func TestDatabaseFilesArePrivate(t *testing.T) {
 		}
 	}
 }
+
+func TestMigrationsRunOnceAndRefuseNewerDatabases(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "forge.db")
+	for range 2 {
+		st, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var version int
+		if err := st.db.QueryRow(`PRAGMA user_version;`).Scan(&version); err != nil || version != 6 {
+			t.Fatalf("version %d, error %v", version, err)
+		}
+		_ = st.Close()
+	}
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`PRAGMA user_version=99;`); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+	if _, err := Open(path); err == nil {
+		t.Fatal("a database from a newer version was opened")
+	}
+}
