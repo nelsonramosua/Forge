@@ -144,7 +144,7 @@ func (s *Server) syncRunningRoutes(ctx context.Context) error {
 			}
 			continue
 		}
-		agent, ok, err := s.store.GetAgent(ctx, activeDeployment.AssignedAgentID)
+		agent, ok, err := s.enrolledAgent(ctx, activeDeployment.AssignedAgentID)
 		if err != nil {
 			return err
 		}
@@ -154,7 +154,7 @@ func (s *Server) syncRunningRoutes(ctx context.Context) error {
 			}
 			continue
 		}
-		dial := fmt.Sprintf("%s:%d", agent.Address, activeDeployment.TargetPort)
+		dial := net.JoinHostPort(agent.Address, strconv.Itoa(activeDeployment.TargetPort))
 		if err := s.proxy.EnsureRoute(ctx, activeDeployment.AppName, activeDeployment.Host, dial); err != nil {
 			return err
 		}
@@ -864,7 +864,8 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w)
 		return
 	}
-	if !s.authorizeAgent(w, r) {
+	agent, ok := s.authorizeAgent(w, r)
+	if !ok {
 		return
 	}
 	var req agentRegisterRequest
@@ -872,26 +873,19 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if req.ID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "agent id is required"})
+	if req.ID != agent.ID {
+		writeAgentMismatch(w)
 		return
 	}
-	address := req.Address
-	if address == "" {
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err == nil {
-			address = host
-		}
-	}
-	err := s.store.UpsertAgent(r.Context(), store.Agent{
-		ID:             req.ID,
+	reported := limitToEnrolment(store.Agent{
+		ID:             agent.ID,
 		Hostname:       req.Hostname,
-		Address:        address,
 		CPUCapacity:    req.CPUCapacity,
 		MemoryCapacity: req.MemoryCapacity,
 		CPUUsed:        req.CPUUsed,
 		MemoryUsed:     req.MemoryUsed,
-	})
+	}, agent)
+	err := s.store.UpsertAgent(r.Context(), reported)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -900,11 +894,16 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAgentSubroutes(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeAgent(w, r) {
+	agent, ok := s.authorizeAgent(w, r)
+	if !ok {
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/agents/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if parts[0] != agent.ID {
+		writeAgentMismatch(w)
+		return
+	}
 	if len(parts) == 4 && parts[1] == "tasks" && parts[3] == "repo-credential" {
 		taskID, err := strconv.ParseInt(parts[2], 10, 64)
 		if err != nil {
@@ -988,14 +987,7 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request, ag
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	address := req.Address
-	if address == "" {
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err == nil {
-			address = host
-		}
-	}
-	if err := s.store.UpdateAgentHeartbeat(r.Context(), agentID, address, req.CPUUsed, req.MemoryUsed); err != nil {
+	if err := s.store.UpdateAgentHeartbeat(r.Context(), agentID, max(req.CPUUsed, 0), max(req.MemoryUsed, 0)); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -1015,10 +1007,14 @@ func (s *Server) handleAgentTasks(w http.ResponseWriter, r *http.Request, agentI
 			return
 		}
 		if task != nil {
-			var payload map[string]interface{}
-			if err := json.Unmarshal([]byte(task.PayloadJSON), &payload); err != nil {
-				writeError(w, http.StatusInternalServerError, err)
-				return
+			payload, err := s.claimedPayload(r.Context(), task)
+			if err != nil {
+				log.Printf("task %d cannot be delivered: %v", task.ID, err)
+				if err := s.failClaimedTask(r.Context(), task); err != nil {
+					writeError(w, http.StatusInternalServerError, err)
+					return
+				}
+				continue
 			}
 			requestID := taskRequestID(task.PayloadJSON)
 			if requestID == "" {
@@ -1051,7 +1047,8 @@ func (s *Server) handleAgentTasks(w http.ResponseWriter, r *http.Request, agentI
 }
 
 func (s *Server) handleTaskSubroutes(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeAgent(w, r) {
+	agent, ok := s.authorizeAgent(w, r)
+	if !ok {
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/")
@@ -1065,28 +1062,29 @@ func (s *Server) handleTaskSubroutes(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid task id"})
 		return
 	}
-	switch parts[1] {
-	case "events":
-		s.handleTaskEvent(w, r, taskID)
-	case "complete":
-		s.handleTaskComplete(w, r, taskID)
-	default:
-		http.NotFound(w, r)
-	}
-}
-
-func (s *Server) handleTaskEvent(w http.ResponseWriter, r *http.Request, taskID int64) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w)
-		return
-	}
 	task, ok, err := s.store.GetTask(r.Context(), taskID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if !ok {
+	if !ok || task.AgentID != agent.ID {
+		// The same answer for both, so that an agent cannot probe for the tasks of others.
 		http.NotFound(w, r)
+		return
+	}
+	switch parts[1] {
+	case "events":
+		s.handleTaskEvent(w, r, task)
+	case "complete":
+		s.handleTaskComplete(w, r, task)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (s *Server) handleTaskEvent(w http.ResponseWriter, r *http.Request, task store.Task) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w)
 		return
 	}
 	var req taskEventRequest
@@ -1123,18 +1121,9 @@ func (s *Server) handleTaskEvent(w http.ResponseWriter, r *http.Request, taskID 
 	writeJSON(w, http.StatusAccepted, event)
 }
 
-func (s *Server) handleTaskComplete(w http.ResponseWriter, r *http.Request, taskID int64) {
+func (s *Server) handleTaskComplete(w http.ResponseWriter, r *http.Request, task store.Task) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w)
-		return
-	}
-	task, ok, err := s.store.GetTask(r.Context(), taskID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if !ok {
-		http.NotFound(w, r)
 		return
 	}
 	var req taskCompleteRequest
@@ -1153,7 +1142,7 @@ func (s *Server) handleTaskComplete(w http.ResponseWriter, r *http.Request, task
 	if requestID == "" {
 		requestID = fmt.Sprintf("task-%d", task.ID)
 	}
-	if err := s.store.CompleteTask(r.Context(), taskID, req.Status); err != nil {
+	if err := s.store.CompleteTask(r.Context(), task.ID, req.Status); err != nil {
 		if err == store.ErrTaskAlreadyCompleted {
 			writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
 			return
@@ -1231,7 +1220,7 @@ func (s *Server) handleTaskComplete(w http.ResponseWriter, r *http.Request, task
 			writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
 			return
 		}
-		if err := s.finishRunTask(r.Context(), deployment, task.AgentID, req.Port); err != nil {
+		if err := s.finishRunTask(r.Context(), deployment, task.AgentID); err != nil {
 			if failErr := s.markDeploymentFailed(r.Context(), deployment, err.Error(), true); failErr != nil {
 				writeError(w, http.StatusInternalServerError, failErr)
 				return
@@ -1510,7 +1499,7 @@ func (s *Server) deploymentHealthy(ctx context.Context, deployment store.Deploym
 	if deployment.TargetPort <= 0 {
 		return false, "no target port", nil
 	}
-	agent, ok, err := s.store.GetAgent(ctx, deployment.AssignedAgentID)
+	agent, ok, err := s.enrolledAgent(ctx, deployment.AssignedAgentID)
 	if err != nil {
 		return false, "", err
 	}
@@ -1650,7 +1639,7 @@ func (s *Server) schedulePending(ctx context.Context) error {
 		}
 		// Scheduling is based on the latest heartbeat capacity snapshot plus a
 		// per-agent active-task cap to avoid piling builds onto one worker.
-		agent, ok := chooseAgent(agentsWithTaskCapacity(agents, activeTasks, s.cfg.MaxTasksPerAgent), appConfig.Resources.CPU, appConfig.Resources.MemoryBytes)
+		agent, ok := chooseAgent(agentsWithTaskCapacity(s.eligibleAgents(agents, appConfig.Name), activeTasks, s.cfg.MaxTasksPerAgent), appConfig.Resources.CPU, appConfig.Resources.MemoryBytes)
 		if !ok {
 			continue
 		}
@@ -1826,7 +1815,7 @@ func (s *Server) enqueueRunTask(ctx context.Context, deployment store.Deployment
 	if err := json.Unmarshal([]byte(deployment.ConfigJSON), &appConfig); err != nil {
 		return err
 	}
-	agent, ok, err := s.store.GetAgent(ctx, agentID)
+	agent, ok, err := s.enrolledAgent(ctx, agentID)
 	if err != nil {
 		return err
 	}
@@ -1870,29 +1859,24 @@ func (s *Server) enqueueRunTask(ctx context.Context, deployment store.Deployment
 	return nil
 }
 
-func (s *Server) finishRunTask(ctx context.Context, deployment store.Deployment, agentID string, port int) error {
+func (s *Server) finishRunTask(ctx context.Context, deployment store.Deployment, agentID string) error {
 	previousDeployments, err := s.store.RunningDeploymentsByHostExcluding(ctx, deployment.Host, deployment.ID)
 	if err != nil {
 		return err
 	}
 	hasPrevious := len(previousDeployments) > 0
+	port := deployment.TargetPort
 	if port <= 0 {
-		port = deployment.TargetPort
-		if port <= 0 {
-			var appConfig forgeyaml.Config
-			if err := json.Unmarshal([]byte(deployment.ConfigJSON), &appConfig); err == nil {
-				port = appConfig.Run.Port
-			}
-		}
+		return fmt.Errorf("deployment %d has no assigned port", deployment.ID)
 	}
-	agent, ok, err := s.store.GetAgent(ctx, agentID)
+	agent, ok, err := s.enrolledAgent(ctx, agentID)
 	if err != nil {
 		return err
 	}
 	if !ok {
 		return fmt.Errorf("agent %s not found", agentID)
 	}
-	dial := fmt.Sprintf("%s:%d", agent.Address, port)
+	dial := net.JoinHostPort(agent.Address, strconv.Itoa(port))
 
 	// Persist the chosen port before touching Caddy so rollback/reconciliation
 	// have enough data to restore the route if the proxy update fails later.
@@ -1969,14 +1953,14 @@ func (s *Server) enqueueStopTask(ctx context.Context, deployment store.Deploymen
 func (s *Server) rollbackDeploymentRoute(ctx context.Context, deployment store.Deployment) error {
 	// Rollback is a proxy operation: point Caddy back to the previous healthy
 	// process that the worker has not yet stopped.
-	agent, ok, err := s.store.GetAgent(ctx, deployment.AssignedAgentID)
+	agent, ok, err := s.enrolledAgent(ctx, deployment.AssignedAgentID)
 	if err != nil {
 		return err
 	}
 	if !ok || agent.Address == "" || deployment.TargetPort <= 0 {
 		return fmt.Errorf("previous deployment %d is not routable", deployment.ID)
 	}
-	dial := fmt.Sprintf("%s:%d", agent.Address, deployment.TargetPort)
+	dial := net.JoinHostPort(agent.Address, strconv.Itoa(deployment.TargetPort))
 	if err := s.proxy.EnsureRoute(ctx, deployment.AppName, deployment.Host, dial); err != nil {
 		return err
 	}
@@ -1990,23 +1974,6 @@ func (s *Server) rollbackDeploymentRoute(ctx context.Context, deployment store.D
 }
 
 func (s *Server) taskPayload(ctx context.Context, deployment store.Deployment, appConfig forgeyaml.Config) (map[string]interface{}, error) {
-	env := make(map[string]string)
-	for _, key := range appConfig.Env {
-		// Only secrets explicitly listed in forge.yaml are decrypted into the
-		// task payload for a deployment.
-		secret, ok, err := s.store.GetSecret(ctx, appConfig.Name, key)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
-		}
-		value, err := s.vault.Decrypt(secret.Nonce, secret.Ciphertext, appConfig.Name+":"+key)
-		if err != nil {
-			return nil, err
-		}
-		env[key] = value
-	}
 	repoFullName := repoFullNameFromURL(deployment.RepoURL)
 	hasRepoCredential := false
 	if repoFullName != "" {
@@ -2044,7 +2011,8 @@ func (s *Server) taskPayload(ctx context.Context, deployment store.Deployment, a
 			"timeout":  appConfig.Health.Timeout,
 			"retries":  appConfig.Health.Retries,
 		},
-		"env": env,
+		// Only the names are stored. The values are decrypted when the agent claims the task.
+		"env_keys": appConfig.Env,
 	}, nil
 }
 
@@ -2678,14 +2646,6 @@ func validDNSName(value string) bool {
 	return true
 }
 
-func (s *Server) authorizeAgent(w http.ResponseWriter, r *http.Request) bool {
-	if constantTimeTokenEqual(bearerToken(r), s.cfg.AgentToken) || constantTimeTokenEqual(r.Header.Get("X-Forge-Agent-Token"), s.cfg.AgentToken) {
-		return true
-	}
-	writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid agent token"})
-	return false
-}
-
 func (s *Server) authorizeAdmin(w http.ResponseWriter, r *http.Request) bool {
 	if constantTimeTokenEqual(bearerToken(r), s.cfg.AdminToken) {
 		return true
@@ -2799,7 +2759,6 @@ type repoAllowRequest struct {
 type agentRegisterRequest struct {
 	ID             string  `json:"id"`
 	Hostname       string  `json:"hostname"`
-	Address        string  `json:"address"`
 	CPUCapacity    float64 `json:"cpu_capacity"`
 	MemoryCapacity int64   `json:"memory_capacity"`
 	CPUUsed        float64 `json:"cpu_used"`
@@ -2807,7 +2766,6 @@ type agentRegisterRequest struct {
 }
 
 type agentHeartbeatRequest struct {
-	Address    string  `json:"address"`
 	CPUUsed    float64 `json:"cpu_used"`
 	MemoryUsed int64   `json:"memory_used"`
 }
@@ -2822,8 +2780,9 @@ type taskCompleteRequest struct {
 	Status    string `json:"status"`
 	Message   string `json:"message"`
 	RequestID string `json:"request_id"`
-	PID       int    `json:"pid"`
-	Port      int    `json:"port"`
+	// The agent reports these for its own logs. Routes always use the port that the control plane assigned.
+	PID  int `json:"pid"`
+	Port int `json:"port"`
 }
 
 type secretPutRequest struct {

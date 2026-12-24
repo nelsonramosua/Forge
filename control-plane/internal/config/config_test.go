@@ -9,7 +9,7 @@ import (
 func setValidEnv(t *testing.T) {
 	t.Helper()
 	t.Setenv("FORGE_MASTER_KEY", base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef")))
-	t.Setenv("FORGE_AGENT_TOKEN", "agent-token")
+	t.Setenv("FORGE_AGENTS_FILE", writeAgents(t, validAgents))
 	t.Setenv("FORGE_ADMIN_TOKEN", "admin-token")
 	t.Setenv("FORGE_GITHUB_WEBHOOK_SECRET", "webhook-secret")
 	t.Setenv("FORGE_ALLOWED_REPOS", "example/release-board")
@@ -21,7 +21,7 @@ func TestFromEnvRequiresSecretsAndAllowlist(t *testing.T) {
 
 	tests := []string{
 		"FORGE_MASTER_KEY",
-		"FORGE_AGENT_TOKEN",
+		"FORGE_AGENTS_FILE",
 		"FORGE_ADMIN_TOKEN",
 		"FORGE_GITHUB_WEBHOOK_SECRET",
 		"FORGE_ALLOWED_REPOS",

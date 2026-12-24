@@ -130,6 +130,18 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	// SQLite gives the WAL and shared-memory files the mode of the database, so this covers them too.
+	file, err := os.OpenFile(absPath, os.O_CREATE|os.O_RDWR, 0600) // #nosec G304 -- the operator chooses this path.
+	if err != nil {
+		return nil, err
+	}
+	err = file.Chmod(0600)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return nil, err
+	}
 	db, err := sql.Open("sqlite", sqliteDSN(absPath))
 	if err != nil {
 		return nil, err
@@ -195,11 +207,11 @@ ON CONFLICT(id) DO UPDATE SET
 	return err
 }
 
-func (s *Store) UpdateAgentHeartbeat(ctx context.Context, id string, address string, cpuUsed float64, memoryUsed int64) error {
+func (s *Store) UpdateAgentHeartbeat(ctx context.Context, id string, cpuUsed float64, memoryUsed int64) error {
 	now := timestamp(time.Now())
 	_, err := s.db.ExecContext(ctx, `
-UPDATE agents SET address=?, cpu_used=?, memory_used=?, status='online', last_seen=?, updated_at=? WHERE id=?;
-`, address, cpuUsed, memoryUsed, now, now, id)
+UPDATE agents SET cpu_used=?, memory_used=?, status='online', last_seen=?, updated_at=? WHERE id=?;
+`, cpuUsed, memoryUsed, now, now, id)
 	return err
 }
 

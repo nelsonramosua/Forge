@@ -44,7 +44,6 @@ struct agent_config {
     char metrics_socket[256];
     char app_root[512];
     char launcher_socket[108];
-    char advertised_address[128];
     int poll_sleep_seconds;
     int build_timeout_seconds;
     int git_timeout_seconds;
@@ -140,7 +139,6 @@ static void load_config(struct agent_config *cfg) {
     snprintf(cfg->metrics_socket, sizeof(cfg->metrics_socket), "%s", env_or("FORGE_METRICS_SOCKET", "/tmp/forge-agent-metrics.sock"));
     snprintf(cfg->app_root, sizeof(cfg->app_root), "%s", env_or("FORGE_AGENT_APP_ROOT", "/var/lib/forge-apps"));
     snprintf(cfg->launcher_socket, sizeof(cfg->launcher_socket), "%s", env_or("FORGE_LAUNCHER_SOCKET", "/run/forge-launcher/launcher.sock"));
-    snprintf(cfg->advertised_address, sizeof(cfg->advertised_address), "%s", env_or("FORGE_AGENT_ADDRESS", ""));
     cfg->poll_sleep_seconds = atoi(env_or("FORGE_AGENT_POLL_SECONDS", "2"));
     if (cfg->poll_sleep_seconds <= 0) {
         cfg->poll_sleep_seconds = 2;
@@ -1415,18 +1413,15 @@ static int register_agent(const struct agent_config *cfg) {
     double cpus = cpu_capacity();
     char *id = json_escape(cfg->agent_id);
     char *host = json_escape(hostname);
-    char *address = json_escape(cfg->advertised_address);
-    const char *body_format = "{\"id\":\"%s\",\"hostname\":\"%s\",\"address\":\"%s\","
+    const char *body_format = "{\"id\":\"%s\",\"hostname\":\"%s\","
                               "\"cpu_capacity\":%.2f,\"memory_capacity\":%ld,\"cpu_used\":0,\"memory_used\":0}";
     char *body = format_json(body_format,
                              id ? id : cfg->agent_id,
                              host ? host : hostname,
-                             address ? address : "",
                              cpus,
                              mem);
     free(id);
     free(host);
-    free(address);
     if (!body) {
         return -1;
     }
@@ -1446,12 +1441,7 @@ static int heartbeat(const struct agent_config *cfg) {
     double cpu_used = metrics.cpu_used;
     long memory_used = metrics.memory_used;
     pthread_mutex_unlock(&metrics.mu);
-    char *address = json_escape(cfg->advertised_address);
-    char *body = format_json("{\"address\":\"%s\",\"cpu_used\":%.2f,\"memory_used\":%ld}",
-                             address ? address : "",
-                             cpu_used,
-                             memory_used);
-    free(address);
+    char *body = format_json("{\"cpu_used\":%.2f,\"memory_used\":%ld}", cpu_used, memory_used);
     if (!body) {
         return -1;
     }

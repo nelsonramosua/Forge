@@ -28,7 +28,7 @@ func newManualDeployTestServer(t *testing.T) (*Server, http.Handler, *store.Stor
 	}
 	srv := New(config.Config{
 		BaseDomain:       "nforge.space",
-		AgentToken:       "agent-token",
+		Agents:           []config.Agent{testAgent("worker-1", "agent-token"), testAgent("worker-2", "other-agent-token")},
 		AdminToken:       "admin-token",
 		AllowedRepos:     []string{"example/app", "example/private"},
 		AllowedBranches:  []string{"main"},

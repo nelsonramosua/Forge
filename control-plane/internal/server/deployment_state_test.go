@@ -135,7 +135,7 @@ func TestFinishRunTaskStopsAllPreviousRunningDeploymentsForHost(t *testing.T) {
 		Host:            "app.nforge.space",
 		TargetPort:      21003,
 	})
-	if err := srv.finishRunTask(ctx, current, "worker-1", 21003); err != nil {
+	if err := srv.finishRunTask(ctx, current, "worker-1"); err != nil {
 		t.Fatal(err)
 	}
 	assertDeploymentStatus(t, st, current.ID, "running")
@@ -166,7 +166,7 @@ func TestFinishRunTaskEnsureRouteFailureMarksDeploymentFailed(t *testing.T) {
 		TargetPort:      21003,
 	})
 
-	err := srv.finishRunTask(ctx, current, "worker-1", 21003)
+	err := srv.finishRunTask(ctx, current, "worker-1")
 	if err == nil {
 		t.Fatal("expected finishRunTask to fail")
 	}
@@ -435,6 +435,7 @@ func newDeploymentStateTestServer(t *testing.T, caddyAdminURL string) (*Server, 
 		DefaultAgentRoot: "/tmp/forge-agent/apps",
 		OnlineWindow:     time.Hour,
 		CaddyAdminURL:    caddyAdminURL,
+		Agents:           []config.Agent{testAgent("worker-1", "agent-token")},
 	}
 	srv := New(cfg, st, nil)
 	return srv, st

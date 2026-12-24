@@ -16,7 +16,7 @@ type Config struct {
 	WorkDir       string
 	BaseDomain    string
 	WebhookSecret string
-	AgentToken    string
+	Agents        []Agent
 	AdminToken    string
 	MasterKey     []byte
 	AllowedRepos  []string
@@ -49,7 +49,6 @@ func FromEnv() (Config, error) {
 		WorkDir:                env("FORGE_WORK_DIR", "data/work"),
 		BaseDomain:             env("FORGE_BASE_DOMAIN", "forge.localhost"),
 		WebhookSecret:          os.Getenv("FORGE_GITHUB_WEBHOOK_SECRET"),
-		AgentToken:             os.Getenv("FORGE_AGENT_TOKEN"),
 		AdminToken:             os.Getenv("FORGE_ADMIN_TOKEN"),
 		AdminAppName:           env("FORGE_ADMIN_APP_NAME", "admin"),
 		AdminAppRepo:           strings.TrimSpace(os.Getenv("FORGE_ADMIN_APP_REPO")),
@@ -92,6 +91,9 @@ func FromEnv() (Config, error) {
 		return Config{}, err
 	}
 	cfg.MasterKey = masterKey
+	if cfg.Agents, err = loadAgents(os.Getenv("FORGE_AGENTS_FILE")); err != nil {
+		return Config{}, err
+	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -100,7 +102,6 @@ func FromEnv() (Config, error) {
 
 func (cfg Config) Validate() error {
 	required := map[string]string{
-		"FORGE_AGENT_TOKEN":           cfg.AgentToken,
 		"FORGE_ADMIN_TOKEN":           cfg.AdminToken,
 		"FORGE_GITHUB_WEBHOOK_SECRET": cfg.WebhookSecret,
 	}
@@ -125,6 +126,15 @@ func (cfg Config) Validate() error {
 	}
 	if cfg.AdminAppRepo != "" && !isSafeRepoName(cfg.AdminAppRepo) {
 		return fmt.Errorf("FORGE_ADMIN_APP_REPO contains invalid repo %q", cfg.AdminAppRepo)
+	}
+	if cfg.AdminAppRepo != "" {
+		allowed := false
+		for _, agent := range cfg.Agents {
+			allowed = allowed || agent.AdminApp
+		}
+		if !allowed {
+			return fmt.Errorf("FORGE_ADMIN_APP_REPO is set, but no agent in FORGE_AGENTS_FILE has admin_app enabled")
+		}
 	}
 	if len(cfg.AllowedBranches) == 0 {
 		return fmt.Errorf("FORGE_ALLOWED_BRANCHES must contain at least one branch")

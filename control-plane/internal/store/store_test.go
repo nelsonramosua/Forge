@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -349,5 +350,30 @@ func TestRepoCredentialMigrationRunsOnExistingDatabase(t *testing.T) {
 		Ciphertext:   "ciphertext",
 	}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDatabaseFilesArePrivate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "forge.db")
+	if err := os.WriteFile(path, nil, 0644); err != nil { // #nosec G306 -- the test needs a readable file to start from.
+		t.Fatal(err)
+	}
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+	files, err := filepath.Glob(path + "*")
+	if err != nil || len(files) < 2 {
+		t.Fatalf("expected the database and its WAL, got %v (%v)", files, err)
+	}
+	for _, file := range files {
+		info, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0600 {
+			t.Errorf("%s has mode %o", file, info.Mode().Perm())
+		}
 	}
 }

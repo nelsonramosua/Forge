@@ -29,7 +29,7 @@ func newRepoCredentialTestServer(t *testing.T) (*Server, http.Handler, *store.St
 	}
 	srv := New(config.Config{
 		BaseDomain:       "nforge.space",
-		AgentToken:       "agent-token",
+		Agents:           []config.Agent{testAgent("worker-1", "agent-token"), testAgent("worker-2", "other-agent-token")},
 		AdminToken:       "admin-token",
 		AllowedRepos:     []string{"example/private"},
 		AllowedBranches:  []string{"main"},
