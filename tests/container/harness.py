@@ -1,0 +1,260 @@
+"""Shared pieces for the container tests: installs the units, fakes the control plane and drives the real agent. All secrets are fake."""
+
+import json
+import os
+import subprocess
+import threading
+import time
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+STAGE = "/forge-test"
+APPS = "/var/lib/forge-agent/apps"
+REPOS = "/srv/repos"
+METADATA = "169.254.169.254"
+COMMITS = {}
+
+APP_SOURCE = r'''
+import json, os, sys, urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+def attempt(action):
+    try:
+        action()
+        return "allowed"
+    except Exception as error:
+        return "blocked: %s" % type(error).__name__
+
+def read(path):
+    with open(path, "rb") as handle:
+        if not handle.read(1):
+            raise ValueError("empty")
+
+def write(path):
+    with open(path, "w") as handle:
+        handle.write("x")
+
+def fetch(url):
+    urllib.request.urlopen(url, timeout=2).read(1)
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+    def do_GET(self):
+        url = urlparse(self.path)
+        query = {key: value[0] for key, value in parse_qs(url.query).items()}
+        body = {"status": "ok"}
+        if url.path == "/probe":
+            pid, tree = query["pid"], query["tree"]
+            body = {
+                "env": sorted(os.environ),
+                "agent token in environment": "blocked" if "FORGE_AGENT_TOKEN" not in os.environ else "allowed",
+                "read agent environ": attempt(lambda: read("/proc/%s/environ" % query["agent"])),
+                "read other app's secret": attempt(lambda: read("/proc/%s/environ" % pid)),
+                "read other app's file": attempt(lambda: read(tree + "/app.py")),
+                "write other app's tree": attempt(lambda: write(tree + "/pwned")),
+                "signal other app": attempt(lambda: os.kill(int(pid), 0)),
+                "reach cloud metadata": attempt(lambda: fetch("http://169.254.169.254/")),
+            }
+        elif url.path == "/hog":
+            block = [bytearray(1 << 20) for _ in range(512)]
+            body = {"blocks": len(block)}
+        elif url.path == "/log":
+            sys.stdout.write(("x" * 1023 + "\n") * int(query["kib"]))
+            sys.stdout.flush()
+        data = json.dumps(body).encode()
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(data)
+
+ThreadingHTTPServer(("0.0.0.0", int(os.environ["PORT"])), Handler).serve_forever()
+'''
+
+
+def sh(command, check=False):
+    """Runs a shell command and returns its trimmed output."""
+    result = subprocess.run(command, shell=True, text=True, capture_output=True)
+    if check and result.returncode:
+        raise RuntimeError("%s: %s" % (command, result.stderr.strip()))
+    return result.stdout.strip()
+
+
+class Report:
+    """Collects named checks and turns them into an exit status."""
+
+    def __init__(self):
+        self.failed = 0
+
+    def check(self, name, passed, detail=""):
+        self.failed += 0 if passed else 1
+        print("%s  %s%s" % ("PASS" if passed else "FAIL", name, "  [%s]" % detail if detail != "" else ""))
+
+    def finish(self):
+        print("%s" % ("all checks passed" if not self.failed else "%d check(s) failed" % self.failed))
+        return 1 if self.failed else 0
+
+
+class ControlPlane:
+    """Minimal control plane: hands out queued tasks and records events and completions."""
+
+    def __init__(self):
+        self.queue, self.done, self.events, self.next_id = [], {}, [], 0
+        self.lock = threading.Lock()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, code, body=b""):
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                with outer.lock:
+                    task = outer.queue.pop(0) if outer.queue else None
+                if task:
+                    self.reply(200, json.dumps(task).encode())
+                else:
+                    self.reply(204)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                parts = self.path.split("/")
+                if self.path.endswith("/events"):
+                    outer.events.append((int(parts[4]), body.get("message", "")))
+                elif self.path.endswith("/complete"):
+                    outer.done[int(parts[4])] = body
+                self.reply(200, b"{}")
+
+        threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", 8080), Handler).serve_forever, daemon=True).start()
+
+    def submit(self, kind, app, deployment, **overrides):
+        """Queues one task and returns its id."""
+        self.next_id += 1
+        task = {
+            "id": self.next_id,
+            "type": kind,
+            "deployment_id": deployment,
+            "app_name": app,
+            "repo_url": "/tmp/repos/%s" % app,
+            "repo_full_name": "",
+            "repo_credential_required": False,
+            "request_id": "request-%d" % self.next_id,
+            "commit_sha": COMMITS[app],
+            "workdir": "%s/%s/%d" % (APPS, app, deployment),
+            "build_commands": [],
+            "run_command": "exec python3 app.py" if kind == "run" else "",
+            "port": 21000 + deployment,
+            "resources": {"memory": "64M", "memory_bytes": 64 << 20, "cpu": 0.2},
+            "health": {"path": "/health", "interval": "1s", "timeout": "1s", "retries": 5},
+            "env": {"APP_SECRET": "FAKE-secret-%s" % app},
+        }
+        task.update(overrides)
+        with self.lock:
+            self.queue.append(task)
+        return task["id"]
+
+    def wait(self, task_id, timeout=25):
+        """Waits for a completion and returns its body, or an empty dict on timeout."""
+        deadline = time.time() + timeout
+        while task_id not in self.done and time.time() < deadline:
+            time.sleep(0.05)
+        return self.done.get(task_id, {})
+
+    def run(self, kind, app, deployment, **overrides):
+        """Queues one task and waits for it."""
+        return self.wait(self.submit(kind, app, deployment, **overrides))
+
+    def stop(self, app, deployment):
+        """Requests a stop, using the same payload shape as the real control plane."""
+        return self.run("run", app, deployment, action="stop", run_command="")
+
+    def log(self, task_id):
+        """Returns everything a task logged."""
+        return "\n".join(message for event_task, message in self.events if event_task == task_id)
+
+
+def http(port, path="/health", timeout=8):
+    """Fetches a path from an app; returns the decoded JSON or None when it is unreachable."""
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d%s" % (port, path), timeout=timeout) as response:
+            return json.loads(response.read())
+    except Exception:
+        return None
+
+
+def app_pid(app, deployment):
+    """Finds the host PID of a deployment's app process."""
+    needle = "/%s/%d/src" % (app, deployment)
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if os.readlink("/proc/%s/cwd" % pid).endswith(needle) and b"app.py" in open("/proc/%s/cmdline" % pid, "rb").read():
+                return int(pid)
+        except OSError:
+            continue
+    return 0
+
+
+def make_repo(app):
+    """Creates the local git repository of a test app."""
+    path = "%s/%s" % (REPOS, app)
+    os.makedirs(path)
+    with open(path + "/app.py", "w") as handle:
+        handle.write(APP_SOURCE)
+    identity = "-c user.name=Forge -c user.email=forge@example.test"
+    sh("cd %s && git init -q -b main && git add . && git %s commit -qm test" % (path, identity), check=True)
+    COMMITS[app] = sh("git -C %s rev-parse HEAD" % path, check=True)
+    sh("chown -R forge:forge %s" % REPOS, check=True)
+
+
+def serve_metadata():
+    """Serves a fake metadata endpoint, so that a blocked request proves filtering and not absence."""
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"metadata")
+
+    sh("ip addr add %s/32 dev lo" % METADATA, check=True)
+    threading.Thread(target=ThreadingHTTPServer((METADATA, 80), Handler).serve_forever, daemon=True).start()
+
+
+def install():
+    """Installs the binaries and the real units, with one drop-in that exposes the local test repositories."""
+    sh("install -m 0755 %s/bin/* /usr/local/bin/" % STAGE, check=True)
+    sh("cp %s/units/*.service /etc/systemd/system/" % STAGE, check=True)
+    os.makedirs(REPOS, exist_ok=True)
+    os.makedirs("/etc/forge", exist_ok=True)
+    if os.path.exists("/etc/systemd/system/forge-launcher.service"):
+        sh("install -d -m 0755 %s" % APPS, check=True)
+    else:
+        sh("install -d -o forge -g forge %s" % APPS, check=True)
+    with open("/etc/forge/agent.env", "w") as handle:
+        handle.write(
+            "FORGE_AGENT_TOKEN=FAKE-agent-token\nFORGE_AGENT_ID=test\nFORGE_AGENT_ADDRESS=127.0.0.1\n"
+            "FORGE_REQUIRE_ISOLATION=true\nFORGE_AGENT_POLL_SECONDS=1\n"
+        )
+    os.makedirs("/etc/systemd/system/forge-agent.service.d", exist_ok=True)
+    with open("/etc/systemd/system/forge-agent.service.d/test.conf", "w") as handle:
+        handle.write("[Service]\nBindReadOnlyPaths=%s:/tmp/repos\n" % REPOS)
+    sh("systemctl daemon-reload", check=True)
+
+
+def start():
+    """Starts the launcher, when it exists, and the agent."""
+    if os.path.exists("/etc/systemd/system/forge-launcher.service"):
+        sh("systemctl start forge-launcher", check=True)
+    sh("systemctl start forge-agent", check=True)
+
+
+def main_pid(unit):
+    """Returns the main PID of a unit."""
+    return int(sh("systemctl show -p MainPID --value %s" % unit) or 0)
