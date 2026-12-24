@@ -10,6 +10,17 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// Limits that the agent and the launcher also enforce. A manifest beyond them must fail here, not on a worker.
+const (
+	MaxBuildCommands = 32
+	MaxCommandBytes  = 4096
+	MaxEnv           = 64
+	maxHealthPath    = 255
+	maxHealthTime    = 10 * time.Minute
+	minMemory        = 1 << 20
+	maxMemory        = 1 << 40
+)
+
 type Config struct {
 	Name      string         `json:"name" yaml:"name"`
 	Runtime   string         `json:"runtime" yaml:"runtime"`
@@ -82,13 +93,16 @@ func validate(cfg Config) (Config, error) {
 	if len(cfg.Build.Commands) == 0 {
 		return Config{}, fmt.Errorf("build.commands must contain at least one command")
 	}
+	if len(cfg.Build.Commands) > MaxBuildCommands {
+		return Config{}, fmt.Errorf("build.commands must not have more than %d commands", MaxBuildCommands)
+	}
 	for i, command := range cfg.Build.Commands {
-		if strings.TrimSpace(command) == "" {
-			return Config{}, fmt.Errorf("build.commands[%d] cannot be empty", i)
+		if err := validateCommand(fmt.Sprintf("build.commands[%d]", i), command); err != nil {
+			return Config{}, err
 		}
 	}
-	if strings.TrimSpace(cfg.Run.Command) == "" {
-		return Config{}, fmt.Errorf("run.command is required")
+	if err := validateCommand("run.command", cfg.Run.Command); err != nil {
+		return Config{}, err
 	}
 	if cfg.Run.Port <= 0 || cfg.Run.Port > 65535 {
 		return Config{}, fmt.Errorf("run.port must be between 1 and 65535")
@@ -104,8 +118,8 @@ func validate(cfg Config) (Config, error) {
 		return Config{}, err
 	}
 	cfg.Resources.MemoryBytes = memoryBytes
-	if cfg.Resources.CPU <= 0 {
-		return Config{}, fmt.Errorf("resources.cpu must be greater than 0")
+	if !(cfg.Resources.CPU >= 0.01 && cfg.Resources.CPU <= 1024) {
+		return Config{}, fmt.Errorf("resources.cpu must be between 0.01 and 1024")
 	}
 	if cfg.Health.Path == "" {
 		cfg.Health.Path = "/"
@@ -113,23 +127,71 @@ func validate(cfg Config) (Config, error) {
 	if !strings.HasPrefix(cfg.Health.Path, "/") {
 		return Config{}, fmt.Errorf("health.path must start with /")
 	}
-	if _, err := time.ParseDuration(cfg.Health.Interval); err != nil {
-		return Config{}, fmt.Errorf("invalid health interval %q", cfg.Health.Interval)
+	if len(cfg.Health.Path) > maxHealthPath || strings.ContainsFunc(cfg.Health.Path, func(r rune) bool { return r <= ' ' || r > '~' }) {
+		return Config{}, fmt.Errorf("health.path must have at most %d printable ASCII characters and no spaces", maxHealthPath)
 	}
-	if _, err := time.ParseDuration(cfg.Health.Timeout); err != nil {
-		return Config{}, fmt.Errorf("invalid health timeout %q", cfg.Health.Timeout)
+	interval, err := healthDuration("health.interval", cfg.Health.Interval)
+	if err != nil {
+		return Config{}, err
 	}
-	if cfg.Health.Retries <= 0 {
-		return Config{}, fmt.Errorf("health.retries must be greater than 0")
+	timeout, err := healthDuration("health.timeout", cfg.Health.Timeout)
+	if err != nil {
+		return Config{}, err
+	}
+	if cfg.Health.Retries <= 0 || cfg.Health.Retries > 1000 {
+		return Config{}, fmt.Errorf("health.retries must be between 1 and 1000")
+	}
+	if total := time.Duration(cfg.Health.Retries) * (interval + timeout); total > maxHealthTime {
+		return Config{}, fmt.Errorf("health checks could take %s, more than the maximum of %s", total, maxHealthTime)
+	}
+	if len(cfg.Env) > MaxEnv {
+		return Config{}, fmt.Errorf("env must not have more than %d keys", MaxEnv)
 	}
 	for i, key := range cfg.Env {
 		key = strings.TrimSpace(key)
 		if key == "" {
 			return Config{}, fmt.Errorf("env[%d] cannot be empty", i)
 		}
+		if !ValidEnvName(key) {
+			return Config{}, fmt.Errorf("env[%d] must be a name of letters, digits and underscores, and not PORT, which Forge sets", i)
+		}
 		cfg.Env[i] = key
 	}
 	return cfg, nil
+}
+
+func validateCommand(field string, command string) error {
+	if strings.TrimSpace(command) == "" {
+		return fmt.Errorf("%s is required", field)
+	}
+	if len(command) > MaxCommandBytes || strings.ContainsRune(command, 0) {
+		return fmt.Errorf("%s must have at most %d bytes and no zero byte; move longer commands to a script", field, MaxCommandBytes)
+	}
+	return nil
+}
+
+func healthDuration(field string, value string) (time.Duration, error) {
+	duration, err := time.ParseDuration(value)
+	if err != nil {
+		return 0, fmt.Errorf("%s: invalid duration %q", field, value)
+	}
+	if duration < 10*time.Millisecond || duration > time.Minute {
+		return 0, fmt.Errorf("%s must be between 10ms and 1m", field)
+	}
+	return duration, nil
+}
+
+// ValidEnvName tells whether a secret can become an environment variable of an app.
+func ValidEnvName(name string) bool {
+	if name == "" || len(name) > 128 || name == "PORT" || (name[0] >= '0' && name[0] <= '9') {
+		return false
+	}
+	for _, r := range name {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidName tells whether a name is a DNS label. The name is used as the app's subdomain without changes, so two names can never share a host.
@@ -174,8 +236,11 @@ func ParseMemory(value string) (int64, error) {
 		value = strings.TrimSuffix(value, "K")
 	}
 	number, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
-	if err != nil || number <= 0 {
+	if err != nil {
 		return 0, fmt.Errorf("invalid memory value")
+	}
+	if bytes := number * float64(multiplier); !(bytes >= minMemory && bytes <= maxMemory) {
+		return 0, fmt.Errorf("memory must be between 1M and 1024G")
 	}
 	return int64(number * float64(multiplier)), nil
 }
