@@ -108,7 +108,7 @@ class ControlPlane:
         self.queue, self.done, self.events, self.next_id = [], {}, [], 0
         self.lock = threading.Lock()
         # Faults a test can switch on.
-        self.poll_seconds, self.failing_reports, self.heartbeat_status, self.slow_heartbeat = 0, 0, 200, False
+        self.poll_seconds, self.failing_reports, self.failing_events, self.heartbeat_status, self.slow_heartbeat = 0, 0, 0, 200, False
         self.heartbeats, self.registrations, self.reports = [], 0, []
         self.accept_events = threading.Event()
         self.accept_events.set()
@@ -142,6 +142,9 @@ class ControlPlane:
                 parts = self.path.split("/")
                 if self.path.endswith("/events"):
                     outer.accept_events.wait()
+                    if outer.failing_events > 0:
+                        outer.failing_events -= 1
+                        return self.reply(503, b"{}")
                     outer.events.append((int(parts[4]), body.get("message", "")))
                 elif self.path.endswith("/complete"):
                     outer.reports.append(int(parts[4]))

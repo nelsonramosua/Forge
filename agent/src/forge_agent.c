@@ -744,6 +744,7 @@ static long memory_capacity(void) {
     return total > 0 ? total : 0;
 }
 
+/* Sends one event and returns the HTTP status, or 0 if there was no answer. */
 static int post_event(const struct agent_config *cfg, long task_id, const char *request_id, const char *level, const char *message) {
     char *escaped_level = json_escape(level);
     char *escaped_message = json_escape(message);
@@ -755,17 +756,15 @@ static int post_event(const struct agent_config *cfg, long task_id, const char *
     free(escaped_message);
     free(escaped_request_id);
     if (!body) {
-        return -1;
+        return 0;
     }
     char path[128];
     snprintf(path, sizeof(path), "/api/v1/tasks/%ld/events", task_id);
     struct http_response resp;
-    int rc = http_request(cfg, "POST", path, body, HTTP_TIMEOUT_MS, &resp);
+    int code = http_request(cfg, "POST", path, body, HTTP_TIMEOUT_MS, &resp) == 0 ? resp.status : 0;
     free(body);
-    if (rc == 0) {
-        http_response_free(&resp);
-    }
-    return rc;
+    http_response_free(&resp);
+    return code;
 }
 
 /* Reports the end of a task until the control plane has accepted it, because nobody else would. */
@@ -1044,7 +1043,14 @@ static bool forward_chunk(const struct agent_config *cfg) {
         snprintf(notice, sizeof(notice), "%ld bytes of output were dropped", dropped);
         post_event(cfg, task_id, request_id, "warning", notice);
     }
-    post_event(cfg, task_id, request_id, "info", data);
+    /* The launcher has already forgotten this chunk. Meanwhile it buffers what follows, and says how much it had to drop. */
+    for (;;) {
+        int code = post_event(cfg, task_id, request_id, "info", data);
+        if (!running || (code != 0 && code < 500)) {
+            break;
+        }
+        pause_millis(1000);
+    }
     free(data);
     return true;
 }

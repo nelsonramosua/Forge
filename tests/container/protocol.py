@@ -49,6 +49,11 @@ finished = control.wait(build, 30)
 during = [beat for beat in control.heartbeats if beat[1] == build]
 report.check("a report is repeated until it is accepted", finished.get("status") == "succeeded" and control.reports.count(build) == 3, control.reports)
 report.check("heartbeats continue during a build and name its task", len(during) >= 2 and largest_gap(control.heartbeats) < 7, "%d, gap %.1f s" % (len(during), largest_gap(control.heartbeats)))
+
+control.failing_events = 4
+lines = control.submit("build", "alpha", 1, build_commands=["for i in $(seq 8); do echo line-$i; sleep 0.7; done"])
+finished = control.wait(lines, 40)
+report.check("output is not lost while the control plane refuses it", finished.get("status") == "succeeded" and control.failing_events == 0 and all("line-%d\n" % i in control.log(lines) + "\n" for i in range(1, 9)), control.log(lines)[-200:])
 time.sleep(1)
 
 ran = control.run("run", "alpha", 1, env={"LARGE": LARGE}, health={"path": "/health", "interval_ms": 100, "timeout_ms": 1000, "retries": 100})
