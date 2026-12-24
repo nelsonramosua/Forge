@@ -1,0 +1,47 @@
+# Run with: promtool test rules tests/ansible/alerts_test.yml
+rule_files:
+  - ../../observability/alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: everything is fine
+    interval: 1m
+    input_series:
+      - { series: 'up{job="forge-control-plane"}', values: 1x90 }
+      - { series: 'up{job="forge-agent-exporters",instance="w:9108"}', values: 1x90 }
+      - { series: forge_agents_online, values: 1x90 }
+      - { series: forge_routes_in_sync, values: 1x90 }
+      - { series: 'forge_apps{state="healthy"}', values: 3x90 }
+      - { series: 'forge_apps{state="down"}', values: 0x90 }
+      - { series: 'forge_apps{state="unhealthy"}', values: 0x90 }
+      # Old failures that nobody repeats, and a restart of the control plane.
+      - { series: forge_deployment_failures_total, values: 7x45 0x45 }
+      - { series: forge_last_backup_timestamp_seconds, values: 0x90 }
+    promql_expr_test:
+      - { expr: 'count(ALERTS{alertstate="firing"})', eval_time: 80m, exp_samples: [] }
+
+  - name: everything is broken
+    interval: 1m
+    input_series:
+      - { series: 'up{job="forge-control-plane"}', values: 0x90 }
+      - { series: 'up{job="forge-agent-exporters",instance="w:9108"}', values: 0x90 }
+      - { series: forge_agents_online, values: 0x90 }
+      - { series: forge_routes_in_sync, values: 0x90 }
+      - { series: 'forge_apps{state="down"}', values: 2x90 }
+      - { series: 'forge_apps{state="unhealthy"}', values: 0x90 }
+      # One more failure just before the check.
+      - { series: forge_deployment_failures_total, values: 7x75 8x15 }
+      # The last backup is 40 hours older than the start.
+      - { series: forge_last_backup_timestamp_seconds, values: -144000x90 }
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 80m
+        exp_samples:
+          - { labels: '{alertname="ForgeControlPlaneDown"}', value: 1 }
+          - { labels: '{alertname="ForgeNoOnlineAgents"}', value: 1 }
+          - { labels: '{alertname="ForgeWorkerDown"}', value: 1 }
+          - { labels: '{alertname="ForgeRoutesOutOfSync"}', value: 1 }
+          - { labels: '{alertname="ForgeAppsDown"}', value: 1 }
+          - { labels: '{alertname="ForgeDeploymentFailures"}', value: 1 }
+          - { labels: '{alertname="ForgeBackupMissing"}', value: 1 }
