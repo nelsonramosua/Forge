@@ -18,7 +18,8 @@ shift
 
 docker build -q -t "${IMAGE}" "${ROOT_DIR}/tests/container" >/dev/null
 
-mkdir -p "${STAGE}/bin" "${STAGE}/units"
+mkdir -p "${STAGE}/bin" "${STAGE}/units" "${STAGE}/ansible"
+cp "${ROOT_DIR}"/infra/ansible/files/* "${STAGE}/ansible/"
 cp "${ROOT_DIR}"/bin/forge-* "${STAGE}/bin/"
 cp "${ROOT_DIR}"/tests/container/* "${STAGE}/"
 if [[ -f "${ROOT_DIR}/launcher/forge-launcher.service" ]]; then
