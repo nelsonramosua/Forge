@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs the playbook of the last commit against two disposable containers with systemd, then checks the result. All secrets are generated here. Needs Docker, Ansible and network access.
+# Runs the playbook of the last commit against two disposable containers with systemd, then checks the result. All secrets are generated here. Needs Docker, Ansible and network access. With KEEP=1 the containers stay after a failure.
 # shellcheck disable=SC2016 # The single-quoted commands run inside a container.
 set -euo pipefail
 
@@ -12,6 +12,10 @@ STAGE="$(mktemp -d)"
 FAILED=0
 
 cleanup() {
+  if [[ -n "${KEEP:-}" && "${DONE:-}" != 1 ]]; then
+    echo "kept ${CONTROL}, ${WORKER} and ${STAGE}"
+    return
+  fi
   docker exec "${CONTROL}" bash -c 'systemctl stop forge-control-plane; umount /var/lib/forge; losetup -d "$0"' "${DEVICE:-none}" >/dev/null 2>&1 || true
   docker rm -f "${CONTROL}" "${WORKER}" >/dev/null 2>&1 || true
   docker network rm "${NAME}" >/dev/null 2>&1 || true
@@ -129,4 +133,5 @@ check "a commit with the same code is built again" provision --diff
 check "the old source is gone" on "${WORKER}" '[ ! -e /opt/forge-src/left-over ]'
 check "the same code restarts nothing" test "${before}" = "$(started)"
 check "a dry run works" provision --check --diff
+[[ "${FAILED}" == 1 ]] || DONE=1
 exit "${FAILED}"
