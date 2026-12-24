@@ -428,19 +428,17 @@ git remote add origin git@github.com:YOUR_USER/forge-e2e-smoke.git
 git push -u origin main
 ```
 
-Get the webhook secret from Ansible Vault:
+Every repository has its own secret; get it from the admin console (**Webhook secret**) or the API:
 
 ```sh
-ansible-vault view infra/ansible/group_vars/all/vault.yml
+curl -H "Authorization: Bearer ADMIN_TOKEN" https://YOUR_BASE_DOMAIN/api/v1/repos/OWNER/REPO/webhook-secret
 ```
-
-Use only `vault_forge_github_webhook_secret` as the GitHub webhook secret.
 
 In the GitHub repository, create a webhook:
 
 - Payload URL: `https://YOUR_BASE_DOMAIN/api/v1/webhook/github`.
 - Content type: `application/json`.
-- Secret: `vault_forge_github_webhook_secret`.
+- Secret: the one of this repository.
 - SSL verification: enabled.
 - Events: just `push`.
 - Active: enabled.

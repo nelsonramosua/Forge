@@ -100,12 +100,13 @@ GitHub push
     │
     ▼
 POST /api/v1/webhook/github
-    │  verify X-Hub-Signature-256 (HMAC-SHA256)
+    │  verify X-Hub-Signature-256 with the secret of that repository
     │  check repo in the effective allowlist
     │  check branch in FORGE_ALLOWED_BRANCHES
     │  validate commit SHA format (40 or 64 hex chars)
-    │  git clone --depth=1 -> parse forge.yaml
-    │  validate forge.yaml (unknown fields rejected)
+    │  git clone --depth=1; ignore the push if its commit is no longer the branch tip
+    │  read forge.yaml (regular file, 64 KiB at most, unknown fields rejected)
+    │  claim the app name for this repository, or reject the deployment
     │
     ▼
 deployments row: status=pending
@@ -325,11 +326,13 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `POST` | `/api/v1/deployments/{id}/rollback` | admin | Create a new deployment from a previous deployment commit |
 | `POST` | `/api/v1/deployments/{id}/retry` | admin | Requeue a failed or stopped deployment |
 | `DELETE` | `/api/v1/deployments/{id}` | admin | Cancel pending work or stop a running deployment |
-| `PUT` | `/api/v1/apps/{app}/secrets/{key}` | admin | Encrypt and store a secret |
+| `PUT` | `/api/v1/apps/{app}/secrets/{key}` | admin | Encrypt and store a secret; before the first deployment, send `repo` too |
+| `DELETE` | `/api/v1/apps/{app}` | admin | Release an app name and delete its secrets; the app must be stopped |
 | `GET` | `/api/v1/apps/{app}/secrets` | admin | List secret key names (not values) |
 | `GET` | `/api/v1/repos` | admin | List allowed repos, source, credential status, and credential scope |
 | `POST` | `/api/v1/repos` | admin | Add an admin-managed allowed repo |
 | `DELETE` | `/api/v1/repos/{owner}/{repo}` | admin | Remove an admin-managed allowed repo |
+| `GET` | `/api/v1/repos/{owner}/{repo}/webhook-secret` | admin | Get the GitHub webhook secret of one repository |
 | `PUT` | `/api/v1/repos/{owner}/{repo}/credential` | admin | Store an encrypted GitHub repo token |
 | `GET` | `/api/v1/repos/{owner}/{repo}/credential` | admin | Check whether a repo credential exists |
 | `DELETE` | `/api/v1/repos/{owner}/{repo}/credential` | admin | Delete a repo credential |
@@ -349,10 +352,10 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_AGENTS_FILE` | YES | — | Control plane: JSON registry of the enrolled workers, read at startup (see [Workers](#workers)) |
 | `FORGE_AGENT_TOKEN` | YES | — | Agent: this worker's own token |
 | `FORGE_ADMIN_TOKEN` | YES | — | Token for admin API endpoints |
-| `FORGE_GITHUB_WEBHOOK_SECRET` | YES | — | GitHub webhook secret for HMAC-SHA256 verification |
+| `FORGE_GITHUB_WEBHOOK_SECRET` | YES | — | Key from which the webhook secret of each repository is derived; never enter it in GitHub |
 | `FORGE_ALLOWED_REPOS` | YES | — | Comma-separated startup `owner/repo` allowlist; admin-managed repos can be added later through the admin API/UI |
 | `FORGE_ALLOWED_BRANCHES` | — | `main` | Comma-separated branch allowlist |
-| `FORGE_ADMIN_APP_NAME` | — | `admin` | App name reserved for the Forge admin console |
+| `FORGE_ADMIN_APP_NAME` | — | `admin` | App name reserved for the Forge admin console; `admin` is always reserved |
 | `FORGE_ADMIN_APP_REPO` | — | — | `owner/repo` allowed to deploy the reserved `admin` subdomain |
 | `FORGE_BASE_DOMAIN` | — | `forge.localhost` | Base domain for app subdomains |
 | `FORGE_ADDR` | — | `:8080` | Control plane listen address |
@@ -398,6 +401,28 @@ The registry in `FORGE_AGENTS_FILE` decides which workers exist. Each entry has 
 To revoke a worker, remove its entry and restart the control plane. Its routes are removed too. Ansible writes the file from the inventory and `vault_forge_agent_tokens`.
 
 App secrets stay encrypted in the database. The control plane decrypts them when a worker claims the task that starts the app; tasks store only the names.
+
+### Apps and repositories
+
+An app name becomes its subdomain, so it must be a DNS label: lowercase letters, digits and hyphens, 63 at most. It belongs to the first repository that deploys it or for which a secret is stored; other repositories get `409`. To store secrets before the first deployment, name the repository:
+
+```sh
+curl -X PUT "https://$FORGE_BASE_DOMAIN/api/v1/apps/APP/secrets/KEY" \
+  -H "Authorization: Bearer $FORGE_ADMIN_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"value":"...","repo":"OWNER/REPO"}'
+```
+
+To move a name to another repository, for example after a rename on GitHub, stop the app and send `DELETE /api/v1/apps/APP`. This also deletes its secrets.
+
+Every repository has its own webhook secret, shown in the admin console and by the API:
+
+```sh
+curl -H "Authorization: Bearer $FORGE_ADMIN_TOKEN" \
+  "https://$FORGE_BASE_DOMAIN/api/v1/repos/OWNER/REPO/webhook-secret"
+```
+
+Organization-wide webhooks do not work, because they use one secret for all repositories. A push only deploys the newest commit of its branch, and a repeated delivery does nothing unless the first one failed.
 
 ### Private Repositories
 
@@ -464,7 +489,9 @@ Forge/
 │       ├── store/          # SQLite store + schema
 │       └── vault/          # AES-256-GCM encryption
 ├── launcher/               # Rust launcher that isolates builds and apps + systemd unit
-├── tests/container/        # isolation, lifecycle and e2e tests with real units
+├── tests/
+│   ├── console/            # admin console tests
+│   └── container/          # isolation, lifecycle and e2e tests with real units
 ├── examples/
 │   ├── forge-admin/        # Python stdlib admin console for Forge
 │   ├── release-board/      # Python/FastAPI status page

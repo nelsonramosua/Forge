@@ -219,8 +219,14 @@ Create a public test repository with `examples/forge.yaml`. Configure GitHub web
 
 - Payload URL: `https://BASE_DOMAIN/api/v1/webhook/github`
 - Content type: `application/json`
-- Secret: `vault_forge_github_webhook_secret`
+- Secret: the one of this repository
 - Event: push
+
+Every repository has its own secret; get it from the admin console (**Webhook secret**) or the API:
+
+```sh
+curl -H "Authorization: Bearer ADMIN_TOKEN" https://BASE_DOMAIN/api/v1/repos/OWNER/REPO/webhook-secret
+```
 
 Watch events:
 

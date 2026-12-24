@@ -17,6 +17,8 @@
    `app isolation is unavailable` means the launcher is not running; its log says why. `after exceeding its memory limit` means `resources.memory` is too low; it applies to the build as well. `timed out` refers to `FORGE_BUILD_TIMEOUT`.
 4. Verify the app's `forge.yaml` has valid build commands, run command, port, health path, and resource limits.
 
+A push that creates no deployment: open the delivery in the GitHub webhook settings and read the response. `401` means the secret is not the one of this repository, `409` that the app name belongs to another repository, and `ignored` that a newer commit exists or that the same delivery was already processed.
+
 ## Recovery
 
 1. Fix the application repository or secret values.

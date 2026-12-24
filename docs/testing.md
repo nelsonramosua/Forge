@@ -18,6 +18,12 @@ golangci-lint run --timeout=5m
 govulncheck ./...
 ```
 
+Test the admin console:
+
+```sh
+python3 -m unittest discover tests/console
+```
+
 Run the local end-to-end harness:
 
 ```sh
@@ -39,7 +45,9 @@ tests/container/run.sh fail_closed.py  # refused requests, and hosts without cgr
 Security checks covered by unit/E2E tests:
 
 - Control-plane startup fails if required tokens, webhook secret, master key, or repository allowlist are missing.
-- GitHub webhooks require `X-Hub-Signature-256`, `X-GitHub-Event: push`, an allowed `owner/repo`, an allowed branch, and a hex commit SHA.
+- GitHub webhooks require `X-Hub-Signature-256` with the secret of that repository, `X-GitHub-Event: push`, an allowed `owner/repo`, an allowed branch, and a hex commit SHA that is the tip of the branch. A repeated delivery creates no deployment.
+- An app name and its secrets belong to one repository, and `forge.yaml` must be a regular file of at most 64 KiB.
+- The admin console rejects changes from other origins, including other apps on the same base domain.
 - Manual deployments reject unknown repos/branches, resolve HEAD server-side, and do not create a deployment if manifest cloning fails.
 - Rollbacks create a new deployment from the source deployment's stored `repo_url` and `commit_sha`, then re-parse `forge.yaml` at that commit.
 - Repository credentials can be stored at repo or owner/org scope; repo-level credentials override owner-level credentials, and neither logs nor task payload APIs expose plaintext tokens.
