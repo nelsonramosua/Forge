@@ -223,7 +223,7 @@
       loop:
         - { path: /var/lib/forge }
         - { path: /var/lib/forge/work }
-        - { path: /etc/forge, owner: root, group: root, mode: "0750" }
+        - { path: /etc/forge, owner: root, mode: "0750" } # The service reads agents.json itself.
         - { path: /var/backups/forge, mode: "0700" }
         - { path: /var/lib/grafana/dashboards, owner: grafana, group: grafana, mode: "0755" }
 
