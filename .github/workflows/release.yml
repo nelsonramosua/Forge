@@ -4,11 +4,8 @@ on:
   push:
     tags:
       - "v*"
+  # Choose the tag under "Use workflow from".
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag to release (e.g. v1.2.3)"
-        required: true
 
 permissions:
   contents: write
@@ -21,9 +18,20 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  tag:
+    name: Check the tag
+    runs-on: ubuntu-latest
+    steps:
+      - name: Refuse to release a branch
+        if: github.ref_type != 'tag' || !startsWith(github.ref_name, 'v')
+        run: |
+          echo "::error::Run this workflow from a tag such as v1.2.3."
+          exit 1
+
   # 1. Run the full CI suite first
   ci:
     name: Full CI gate
+    needs: tag
     uses: ./.github/workflows/ci.yml
 
   # 2. Build binaries (amd64 + arm64)
@@ -31,16 +39,17 @@ jobs:
     name: Build (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
     needs: ci
+    # The oldest supported system, because the agent and the launcher need at least the C library they were built with.
     strategy:
       fail-fast: true
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-latest
+            runner: ubuntu-22.04
             goarch: amd64
             cc: gcc
           - arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
             goarch: arm64
             cc: gcc
 
@@ -62,12 +71,11 @@ jobs:
       - name: Embed version metadata
         id: version
         run: |
-          TAG="${GITHUB_REF_NAME:-${{ inputs.tag }}}"
-          COMMIT=$(git rev-parse --short HEAD)
-          BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "commit=${COMMIT}" >> "$GITHUB_OUTPUT"
-          echo "build_time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=${GITHUB_REF_NAME}"
+            echo "commit=$(git rev-parse --short HEAD)"
+            echo "build_time=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Build Go binaries
         env:
@@ -97,11 +105,17 @@ jobs:
             agent/src/forge_agent.c \
             agent/src/json_parser.c
 
+      - uses: dtolnay/rust-toolchain@1.94.0
+
+      - name: Build the launcher
+        run: make bin/forge-launcher
+
       - name: Verify binaries run
         run: |
-          file bin/forge-control-plane bin/forge-exporter bin/forge-agent
+          file bin/forge-control-plane bin/forge-exporter bin/forge-agent bin/forge-launcher
           timeout 5s ./bin/forge-control-plane --version
           timeout 5s ./bin/forge-exporter --version
+          timeout 5s ./bin/forge-launcher --version
 
       - name: Package tarball
         run: |
@@ -109,7 +123,8 @@ jobs:
           tar -czf "$ARCHIVE" -C bin \
             forge-control-plane \
             forge-exporter \
-            forge-agent
+            forge-agent \
+            forge-launcher
           echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
 
       - name: Compute checksum
@@ -208,4 +223,5 @@ jobs:
           tar -xzf "$ARCHIVE"
           timeout 5s ./forge-control-plane --version
           timeout 5s ./forge-exporter --version
+          timeout 5s ./forge-launcher --version
           file forge-agent

@@ -119,6 +119,8 @@ jobs:
           fi
 
       - name: Write tfvars
+        env:
+          EXTRA_TFVARS: ${{ vars.FORGE_EXTRA_TFVARS }}
         run: |
           cat > infra/terraform/aws/terraform.tfvars << EOF
           aws_region          = "${AWS_REGION}"
@@ -127,6 +129,8 @@ jobs:
           ssh_public_key_path = "/tmp/forge-drift/forge_aws.pub"
           key_pair_name       = "forge-aws"
           EOF
+          # Every other value that differs from the defaults, such as instance types.
+          printf '%s\n' "${EXTRA_TFVARS}" >> infra/terraform/aws/terraform.tfvars
 
       - name: Create backend config for S3
         run: |
@@ -148,34 +152,40 @@ jobs:
       - name: Terraform plan (drift detection)
         id: plan
         run: |
-          set +e
+          code=0
           terraform -chdir=infra/terraform/aws plan \
             -detailed-exitcode \
-            -refresh=true \
             -input=false \
+            -no-color \
             -out=/tmp/tfplan \
-            2>&1 | tee /tmp/plan_output.txt
-          EXIT_CODE=$?
-          echo "exit_code=${EXIT_CODE}" >> "$GITHUB_OUTPUT"
-          set -e
+            > /tmp/plan_output.txt 2>&1 || code=$?
 
-          # exit codes: 0 = no drift, 1 = error, 2 = there is drift
-          case $EXIT_CODE in
-            0) echo "drift=false" >> "$GITHUB_OUTPUT" ;;
-            2) echo "drift=true"  >> "$GITHUB_OUTPUT" ;;
-            *) echo "drift=error" >> "$GITHUB_OUTPUT"; exit $EXIT_CODE ;;
-          esac
+          # 0 = no changes, 2 = changes, anything else = error
+          if [ "${code}" -ne 0 ] && [ "${code}" -ne 2 ]; then
+            cat /tmp/plan_output.txt
+            exit "${code}"
+          fi
+
+          # Only names, because issues and logs are public and values hold addresses. The generated inventory file never exists on a runner, so it is not drift.
+          terraform -chdir=infra/terraform/aws show -json /tmp/tfplan | jq -r '
+            .resource_changes[]?
+            | select(.mode == "managed" and .type != "local_file" and .change.actions != ["no-op"])
+            | "\(.change.actions | join("/")) \(.address)"' > /tmp/drift.txt
+          if [ -s /tmp/drift.txt ]; then
+            echo "drift=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "drift=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Show plan summary
         if: steps.plan.outputs.drift == 'true'
         run: |
-          echo "### Drift detected" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          # Show only the diff lines (+ / - / ~) to not expose IPs in the log
-          grep -E "^\s*(#|\+|-|~|Plan:)" /tmp/plan_output.txt \
-            | grep -v "aws_access_key\|secret\|password\|token" \
-            >> "$GITHUB_STEP_SUMMARY" || true
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo "### Drift detected"
+            echo '```'
+            cat /tmp/drift.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Open GitHub issue on drift
         if: steps.plan.outputs.drift == 'true'
@@ -183,14 +193,7 @@ jobs:
         with:
           script: |
             const fs = require('fs');
-            const raw = fs.readFileSync('/tmp/plan_output.txt', 'utf8');
-
-            // Filter sensitive lines before putting them in the issue
-            const safe = raw
-              .split('\n')
-              .filter(l => /^\s*(#|\+|-|~|Plan:|No changes)/.test(l))
-              .filter(l => !/secret|token|password|key_id/i.test(l))
-              .join('\n');
+            const safe = fs.readFileSync('/tmp/drift.txt', 'utf8').trim();
 
             const title = `Terraform drift detected — ${new Date().toISOString().slice(0,10)}`;
 

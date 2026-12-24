@@ -151,9 +151,9 @@ jobs:
         id: trivy-check
         run: |
           if [ -f trivy.sarif ]; then
-            echo "sarif_present=true" >> $GITHUB_OUTPUT
+            echo "sarif_present=true" >> "$GITHUB_OUTPUT"
           else
-            echo "sarif_present=false" >> $GITHUB_OUTPUT
+            echo "sarif_present=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Upload Trivy SARIF
@@ -201,6 +201,11 @@ jobs:
             --exclude infra/ansible/group_vars/all/vault.yml \
             infra/ansible/playbook.yml
 
+      - name: Test the alert rules
+        run: |
+          docker run --rm -v "$PWD:/forge:ro" --entrypoint promtool \
+            prom/prometheus:v2.53.0 test rules /forge/tests/ansible/alerts_test.yml
+
   console:
     name: Admin console (unittest)
     runs-on: ubuntu-latest
@@ -224,7 +229,7 @@ jobs:
           severity: warning
 
       - name: shellcheck (container tests)
-        run: shellcheck tests/container/run.sh
+        run: shellcheck tests/container/run.sh tests/ansible/run.sh infra/ansible/files/forge-backup
 
   # 7. forge.yaml examples validation
   forgeyaml:
@@ -297,7 +302,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [e2e, isolation, lifecycle, fail_closed, trees, builds, protocol, state]
+        suite: [e2e, isolation, lifecycle, fail_closed, trees, builds, protocol, state, backup]
     steps:
       - uses: actions/checkout@v6
 
@@ -315,11 +320,26 @@ jobs:
       - name: Run container suite
         run: tests/container/run.sh ${{ matrix.suite }}.py
 
+  # 9. The playbook against two disposable machines
+  provision:
+    name: Ansible playbook (containers)
+    runs-on: ubuntu-latest
+    needs: [iac, e2e]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install Ansible
+        run: pip install --quiet ansible==10.6.0
+
+      - name: Run the playbook
+        run: tests/ansible/run.sh
+
   # Status gate (required by branch protection)
   ci-ok:
     name: CI passed
     runs-on: ubuntu-latest
-    needs: [go, c, rust, security, iac, console, shell, forgeyaml, e2e]
+    needs: [go, c, rust, security, iac, console, shell, forgeyaml, e2e, provision]
     if: always()
     steps:
       - name: Check all required jobs
