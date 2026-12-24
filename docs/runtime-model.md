@@ -25,9 +25,20 @@ run:
 
 Do not add every application package to the Forge Ansible playbook. The playbook should install runtime managers and safe baseline tools, not each app's libraries.
 
-The worker service runs as the unprivileged `forge` user. Build and run commands still execute shell defined by the application repository, so only repositories in the effective allowlist should be allowed to trigger deployments. The effective allowlist is the startup `FORGE_ALLOWED_REPOS` set plus admin-managed repositories stored in the control-plane database.
-The systemd unit also denies access to common instance metadata addresses, so application commands should not be able to read cloud metadata from the worker.
-Workers default to `FORGE_REQUIRE_ISOLATION=true`, which makes build tasks fail closed if the build runner cannot create Linux namespaces.
+The agent and builds run as the unprivileged `forge` user, and each app runs under its own UID. Build and run commands still execute shell defined by the application repository, so only repositories in the effective allowlist should be allowed to trigger deployments. The effective allowlist is the startup `FORGE_ALLOWED_REPOS` set plus admin-managed repositories stored in the control-plane database.
+The systemd units deny access to common instance metadata addresses, so neither builds nor apps can read cloud metadata from the worker.
+
+## App isolation
+
+`forge-launcher` starts every app with its own UID, cgroup and PID, mount, IPC and UTS namespaces. What that means for an app:
+
+- It can write to its checkout, `$HOME`, `/tmp` and `/dev/shm`. `/tmp` starts empty; everything else is read-only.
+- Its environment holds `PATH`, `LANG`, `HOME`, `PORT` and the variables listed under `env`, nothing else.
+- Going over `resources.memory` kills the whole app, because swap is not available. `resources.cpu` is a hard limit, and an app can have at most 512 processes and threads.
+- `HOME` and the checkout keep the same path during build and runtime, so virtualenvs keep working. A retry starts from an empty tree, and `stop` deletes it: keep persistent data elsewhere.
+- Apps still share the network: they can reach each other's ports on the worker.
+
+If isolation is unavailable the deployment fails; it never runs unprotected. The reasons are in [the ADR](adr/forge-launcher.md).
 
 The control plane also serves a public landing page and `/api/v1/status`, stores encrypted repo credentials at repo or owner/org scope, and reserves the `admin` subdomain for the bundled Forge admin console when `FORGE_ADMIN_APP_REPO` is configured. Credential lookup tries `owner/repo` first, then `owner`, then unauthenticated clone for public repositories.
 

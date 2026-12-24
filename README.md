@@ -54,7 +54,7 @@ GitHub
 │  │  - polls /api/v1/agents/{id}/tasks every 2s    │   │
 │  │  - streams stdout/stderr back to control plane │   │
 │  │  - health-checks deployed apps                 │   │
-│  │  - attaches cgroup limits to running processes │   │
+│  │  - asks forge-launcher to run and stop apps    │   │
 │  │  - exposes Prometheus metrics via Unix socket  │   │
 │  └───────────────┬────────────────────────────────┘   │
 │                  │ fork+exec                          │
@@ -65,7 +65,13 @@ GitHub
 │  │  - execvp() the build command                  │   │
 │  └────────────────────────────────────────────────┘   │
 │                                                       │
-│  App processes (fork'd by agent, bound to $PORT)      │
+│  ┌────────────────────────────────────────────────┐   │
+│  │  forge-launcher  (Rust, root, no network)      │   │
+│  │  - one UID, cgroup and namespaces per app      │   │
+│  │  - owns deployment trees and app output        │   │
+│  └───────────────┬────────────────────────────────┘   │
+│                  │ clone3                             │
+│  App processes (own UID, bound to $PORT)              │
 └───────────────────────────┬───────────────────────────┘
                             │ private IP:port
                             ▼
@@ -120,6 +126,7 @@ deployments row: status=pending
     │
     ▼ agent poll (every 2s)
     │  claim task (SELECT … FOR UPDATE via SQLite transaction)
+    │  forge-launcher prepare: new empty tree
     │  git clone / git fetch + checkout commit SHA
     │  for each build command:
     │    fork forge-build-runner
@@ -129,6 +136,7 @@ deployments row: status=pending
     │      -> write uid_map, gid_map (unprivileged root in ns)
     │      -> execvp /bin/sh -lc "{command}"
     │    stream stdout/stderr -> POST /api/v1/tasks/{id}/events
+    │  forge-launcher handoff: tree -> app UID, commit SHA recorded
     │
     ▼ POST /api/v1/tasks/{id}/complete  status=succeeded
     │  control plane: create task: type=run
@@ -137,9 +145,9 @@ deployments row: status=pending
     ▼ agent poll
     │  decrypt secrets from vault -> inject as env vars
     │  inject PORT env var (allocated from 20000-39999)
-    │  fork app process: execl /bin/sh -lc "{run.command}"
-    │  attach app process to cgroup
-    │  stream app logs to control plane
+    │  forge-launcher run: check the SHA, then /bin/sh -lc "{run.command}"
+    │    in its own UID, cgroup and namespaces
+    │  poll app logs from the launcher -> control plane
     │  health check loop:
     │    GET http://127.0.0.1:{port}{health.path}
     │    retry × health.retries with health.interval sleep
@@ -156,7 +164,7 @@ deployments row: status=pending
     ▼ app is live at https://{app}.{base-domain}
 ```
 
-If health checks fail: agent kills the process (SIGTERM -> 5s -> SIGKILL), reports `failed`, control plane rolls back the Caddy route to the previous running deployment.
+If health checks fail or the app exits: the launcher kills the whole cgroup, the agent reports `failed`, control plane rolls back the Caddy route to the previous running deployment.
 
 Manual deployments use the same manifest parsing and scheduling path. `POST /api/v1/deployments` validates the repo and branch, resolves HEAD inside the control plane when no commit is supplied, parses `forge.yaml`, creates a pending deployment, and returns the resolved deployment view. Rollbacks create a new deployment from the selected deployment's stored `repo_url` and `commit_sha`, then re-parse `forge.yaml` at that commit.
 
@@ -187,13 +195,15 @@ A single-process, poll-driven worker. Key design points:
 
 - **HTTP client**: hand-rolled over raw TCP sockets (`connect_tcp` -> `SO_RCVTIMEO`/`SO_SNDTIMEO` 30s). No libcurl dependency.
 - **JSON parser**: custom recursive-descent parser (`json_parser.c/h`) with typed tree (`JSON_OBJECT`, `JSON_ARRAY`, `JSON_STRING`, `JSON_NUMBER`, `JSON_BOOL`, `JSON_NULL`), correct UTF-16 surrogate pair handling, and `json_value_as_string` that returns `false` on truncation.
-- **Task execution**: `run_build_task` forks `forge-build-runner` per build command and streams output via pipe. `run_app_task` forks the app process directly with `setsid()` for process group isolation.
+- **Task execution**: `run_build_task` forks `forge-build-runner` per build command and streams output via pipe. Every child gets an explicit environment, never the agent's own, and inherits no descriptors. `run_app_task` asks `forge-launcher` to start the app.
 - **Build timeout**: `FORGE_BUILD_TIMEOUT` seconds; implemented with `poll()` + `CLOCK_MONOTONIC` loop, `SIGKILL` on expiry.
-- **Health checks**: plain TCP connect + raw HTTP/1.1 GET to `127.0.0.1:{port}{path}`.
-- **Process monitoring**: detached `process_monitor_thread` calls `waitpid` on running app so `metrics.running_processes` stays accurate.
-- **Graceful termination**: `kill(-pid, SIGTERM)` -> 5s poll -> `kill(-pid, SIGKILL)`.
+- **Health checks**: plain TCP connect + raw HTTP/1.1 GET to `127.0.0.1:{port}{path}`, counted only while the launcher reports the app itself as running.
+- **App logs**: `app_log_thread` polls the launcher, which buffers 64 KiB per app and drops the oldest output, so a slow control plane never blocks an app.
 - **Metrics**: Unix socket HTTP server (`SOCK_STREAM`, `AF_UNIX`) serves Prometheus text format; `chmod 0660` on socket path.
-- **Cgroup attachment**: writes `memory.max`, `cpu.max`, and `cgroup.procs` to `/sys/fs/cgroup/forge/run-{deployment_id}` for running apps.
+
+### Launcher (`launcher/`, Rust)
+
+The only privileged component on a worker. It accepts one bounded JSON request per connection on a Unix socket, only from the agent, and never a path. Each app runs as UID `1000000000 + deployment ID` in its own PID, mount, IPC and UTS namespaces and its own cgroup (`memory.max`, no swap, `cpu.max`, `pids.max`), without capabilities, and sees no other deployment's files. If any step is unavailable the deploy fails; there is no unisolated mode. Apps stop when the launcher stops and survive an agent restart. Requires cgroup v2, systemd and Linux 6.5 or newer. Design and limits: [`docs/adr/forge-launcher.md`](docs/adr/forge-launcher.md).
 
 ### Build runner (`build-runner/src/forge_build_runner.c`, C11)
 
@@ -204,7 +214,7 @@ Invoked by the agent as a subprocess per build command.
 3. Parent writes `uid_map` and `gid_map` (`0 {host-uid} 1`) and writes `deny` to `setgroups`.
 4. Sends sync byte to child via pipe; child `chdir`s and `execvp`s the command.
 5. Parent attaches child PID to cgroup, then `waitpid`s.
-6. Falls back to bare `fork()` only if `--require-isolation` is not set; in production `FORGE_REQUIRE_ISOLATION=true` makes it fail hard.
+6. The agent always passes `--require-isolation`, so a build fails if namespaces are unavailable.
 
 ### Reverse proxy (Caddy)
 
@@ -303,17 +313,9 @@ export FORGE_BASE_DOMAIN=forge.localhost
 FORGE_ADDR=:8080 FORGE_DB_PATH=data/forge.db FORGE_WORK_DIR=data/work \
   make run-control-plane
 
-# Terminal 2 — agent
-FORGE_CONTROL_PLANE_URL=http://127.0.0.1:8080 \
-FORGE_RUNNER_PATH=./bin/forge-build-runner \
-FORGE_AGENT_TOKEN=$FORGE_AGENT_TOKEN \
-  make run-agent
-
-# Terminal 3 — Prometheus exporter (optional)
-FORGE_AGENT_METRICS_SOCKET=/tmp/forge-agent-metrics.sock ./bin/forge-exporter
 ```
 
-End-to-end local test (starts control plane + agent, fires a signed webhook, waits for `running`):
+Builds and apps need `forge-launcher`, which runs as root under systemd, so a worker does not run directly on a development machine. The end-to-end test starts a complete one in a disposable container (needs Docker), fires a signed webhook, waits for `running` and stops the app again:
 
 ```sh
 scripts/e2e-local.sh
@@ -383,9 +385,10 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_CONTROL_PLANE_URL` | — | `http://127.0.0.1:8080` | Agent: control plane URL |
 | `FORGE_AGENT_ID` | — | hostname | Agent: stable worker ID |
 | `FORGE_AGENT_ADDRESS` | — | auto-detected | Agent: address Caddy uses to reach app ports |
-| `FORGE_AGENT_APP_ROOT` | — | `/var/lib/forge-agent/apps` | Agent: app workspace root |
+| `FORGE_AGENT_APP_ROOT` | — | `/var/lib/forge-apps` | Control plane, agent and launcher: deployment trees; every parent must be writable only by root |
+| `FORGE_LAUNCHER_SOCKET` | — | `/run/forge-launcher/launcher.sock` | Agent and launcher: Unix socket |
+| `FORGE_AGENT_USER` | — | `forge` | Launcher: the only user allowed to connect |
 | `FORGE_RUNNER_PATH` | — | `./bin/forge-build-runner` | Agent: path to build runner binary |
-| `FORGE_REQUIRE_ISOLATION` | — | `true` | Agent: fail build if Linux namespaces unavailable |
 | `FORGE_BUILD_TIMEOUT` | — | `0` (disabled) | Agent: max build time in seconds |
 | `FORGE_AGENT_POLL_SECONDS` | — | `2` | Agent: task poll interval |
 | `FORGE_METRICS_SOCKET` | — | `/tmp/forge-agent-metrics.sock` | Agent: Unix socket for worker metrics |
@@ -434,7 +437,7 @@ The `admin` subdomain is reserved. To deploy the bundled admin console at `admin
 | State store | SQLite WAL | PostgreSQL, etcd | No external database; WAL mode gives concurrent reads with serialised writes; task claiming uses transactions for correctness |
 | Secret storage | AES-256-GCM in SQLite | External vault, env files | Encryption at rest with AAD binding; no additional service dependency |
 | Reverse proxy | Caddy | nginx | JSON Admin API for dynamic config without reload; built-in ACME/On-Demand TLS |
-| Isolation model | cgroups v2 + Linux namespaces | Docker, containerd | No daemon dependency; exercises Linux primitives directly; `--require-isolation` enforced in production |
+| Isolation model | cgroups v2 + Linux namespaces | Docker, containerd | No daemon dependency; exercises Linux primitives directly; no unisolated fallback |
 | Infrastructure | Terraform (AWS + OCI) + Ansible | Docker Compose, k8s | Reproducible cloud infrastructure with clear separation between provisioning and configuration |
 | Rollback | Restore previous deployment's Caddy route | Blue-green swap | Simplest correct behaviour: if new deployment fails, re-point the proxy at the last known-good process |
 
@@ -460,6 +463,8 @@ Forge/
 │       ├── server/         # HTTP handlers, scheduler, SSE hub
 │       ├── store/          # SQLite store + schema
 │       └── vault/          # AES-256-GCM encryption
+├── launcher/               # Rust launcher that isolates runtime apps + systemd unit
+├── tests/container/        # isolation, lifecycle and e2e tests with real units
 ├── examples/
 │   ├── forge-admin/        # Python stdlib admin console for Forge
 │   ├── release-board/      # Python/FastAPI status page

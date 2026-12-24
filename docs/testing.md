@@ -8,6 +8,7 @@ make build
 make test
 go test -race ./...
 go vet ./...
+cargo clippy --manifest-path launcher/Cargo.toml --all-targets -- -D warnings
 ./bin/forge-build-runner --workdir /tmp --cgroup smoke -- /bin/sh -lc /bin/true
 ./bin/forge-build-runner --require-isolation --workdir /tmp --cgroup strict-smoke -- /bin/sh -lc /bin/true
 ```
@@ -25,7 +26,15 @@ Run the local end-to-end harness:
 scripts/e2e-local.sh
 ```
 
-The local E2E test starts a temporary control plane and agent, creates a temporary Git repo with `forge.yaml`, sends a signed GitHub-style webhook, and waits for the deployment to become `running`. It also exercises the current port-assignment and route-reconciliation path.
+It starts the real control plane, agent and launcher in a disposable privileged Ubuntu 22.04 container with systemd, sends a signed GitHub-style webhook, waits for the deployment to become `running` and stops it again. It needs Docker, cgroup v2 and Linux 6.5 or newer on the host.
+
+The other container tests use a fake control plane and can run at the same time:
+
+```sh
+tests/container/run.sh isolation.py    # apps and hostile builds try to reach tokens, secrets, files and processes
+tests/container/run.sh lifecycle.py    # limits, logs, stop, agent and launcher restarts
+tests/container/run.sh fail_closed.py  # refused requests, and hosts without cgroups, namespaces or a recent kernel
+```
 
 Security checks covered by unit/E2E tests:
 
@@ -37,7 +46,7 @@ Security checks covered by unit/E2E tests:
 - Admin-managed allowed repos are stored separately from startup `FORGE_ALLOWED_REPOS`; config-sourced repos remain read-only through the API/UI.
 - Deployments use dynamically allocated app ports from `20000-39999`.
 - `forge.yaml` parsing rejects unknown fields and accepts normal quoted YAML values.
-- Production worker builds require Linux namespace isolation instead of falling back to plain `fork()`.
+- Builds and apps require isolation; there is no fallback.
 
 ## Infrastructure
 

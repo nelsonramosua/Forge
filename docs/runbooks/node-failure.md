@@ -12,16 +12,17 @@
 1. Check control-plane logs for heartbeat failures or scheduler errors:
    `journalctl -u forge-control-plane -n 200 --no-pager`
 2. Check each worker service:
-   `systemctl status forge-agent forge-exporter`
+   `systemctl status forge-launcher forge-agent forge-exporter`
 3. Verify the worker can reach the control plane:
    `curl -fsS http://CONTROL_PLANE_IP:8080/healthz`
-4. Inspect cgroup and namespace permissions if builds are failing:
-   `journalctl -u forge-agent -n 200 --no-pager`
+4. Inspect cgroup and namespace errors if deployments are failing:
+   `journalctl -u forge-launcher -u forge-agent -n 200 --no-pager`
 
 ## Recovery
 
 1. Restart the agent:
    `systemctl restart forge-agent`
+   This keeps apps running. Restarting `forge-launcher` stops every app on the worker; the control plane then marks them failed and retries them.
 2. If the node is unavailable, provision a replacement worker with Terraform and rerun Ansible:
    `terraform apply`
    `ansible-playbook -i infra/ansible/inventory.ini infra/ansible/playbook.yml`
