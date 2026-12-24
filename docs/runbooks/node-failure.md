@@ -32,4 +32,5 @@
 
 - Keep at least two workers online for production.
 - Alert on disk pressure and memory pressure before the agent stops heartbeating.
+- Give every worker its own token and an entry in `/etc/forge/agents.json` on the control plane. To revoke a worker, remove its entry and restart the control plane.
 - Keep the agent token and control-plane URL in `/etc/forge/agent.env` managed by configuration management.

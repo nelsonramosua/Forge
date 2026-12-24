@@ -280,12 +280,20 @@ make test
 
 # Generate credentials
 export FORGE_MASTER_KEY="$(openssl rand -base64 32)"
-export FORGE_AGENT_TOKEN="$(openssl rand -hex 32)"
+AGENT_TOKEN="$(openssl rand -hex 32)"
 export FORGE_ADMIN_TOKEN="$(openssl rand -hex 32)"
 export FORGE_GITHUB_WEBHOOK_SECRET="$(openssl rand -hex 32)"
 export FORGE_ALLOWED_REPOS=your-github-user/your-repo
 export FORGE_ALLOWED_BRANCHES=main
 export FORGE_BASE_DOMAIN=forge.localhost
+
+# Enroll one worker; its agent gets FORGE_AGENT_TOKEN=$AGENT_TOKEN
+mkdir -p data
+cat > data/agents.json <<EOF
+[{"id": "worker-1", "token_sha256": "$(printf %s "$AGENT_TOKEN" | sha256sum | cut -d' ' -f1)",
+  "address": "10.0.0.5", "cpu": 2, "memory_bytes": 2147483648, "admin_app": true}]
+EOF
+export FORGE_AGENTS_FILE=data/agents.json
 
 # Terminal 1 — control plane
 FORGE_ADDR=:8080 FORGE_DB_PATH=data/forge.db FORGE_WORK_DIR=data/work \
@@ -303,7 +311,7 @@ scripts/e2e-local.sh
 
 ## API reference
 
-All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent endpoints require `Authorization: Bearer $FORGE_AGENT_TOKEN`.
+All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent endpoints require `Authorization: Bearer` with the token of that agent; an agent only reaches its own ID and tasks.
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
@@ -338,7 +346,8 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `FORGE_MASTER_KEY` | YES | — | 32-byte key (base64, hex, or raw) for AES-256-GCM secret encryption |
-| `FORGE_AGENT_TOKEN` | YES | — | Shared token for agent ↔ control plane authentication |
+| `FORGE_AGENTS_FILE` | YES | — | Control plane: JSON registry of the enrolled workers, read at startup (see [Workers](#workers)) |
+| `FORGE_AGENT_TOKEN` | YES | — | Agent: this worker's own token |
 | `FORGE_ADMIN_TOKEN` | YES | — | Token for admin API endpoints |
 | `FORGE_GITHUB_WEBHOOK_SECRET` | YES | — | GitHub webhook secret for HMAC-SHA256 verification |
 | `FORGE_ALLOWED_REPOS` | YES | — | Comma-separated startup `owner/repo` allowlist; admin-managed repos can be added later through the admin API/UI |
@@ -361,8 +370,7 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_MAX_SCHEDULE_BATCH` | — | `20` | Max pending deployments considered per scheduler tick |
 | `FORGE_MAX_TASKS_PER_AGENT` | — | `1` | Max active tasks assigned to one agent |
 | `FORGE_CONTROL_PLANE_URL` | — | `http://127.0.0.1:8080` | Agent: control plane URL |
-| `FORGE_AGENT_ID` | — | hostname | Agent: stable worker ID |
-| `FORGE_AGENT_ADDRESS` | — | auto-detected | Agent: address Caddy uses to reach app ports |
+| `FORGE_AGENT_ID` | — | hostname | Agent: worker ID, as enrolled |
 | `FORGE_AGENT_APP_ROOT` | — | `/var/lib/forge-apps` | Control plane, agent and launcher: deployment trees; every parent must be writable only by root, and both worker units need a matching `ReadWritePaths` |
 | `FORGE_LAUNCHER_SOCKET` | — | `/run/forge-launcher/launcher.sock` | Agent and launcher: Unix socket |
 | `FORGE_AGENT_USER` | — | `forge` | Launcher: the only user allowed to connect |
@@ -374,6 +382,22 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_AGENT_METRICS_SOCKET` | — | `/tmp/forge-agent-metrics.sock` | Exporter source Unix socket |
 
 ---
+
+### Workers
+
+The registry in `FORGE_AGENTS_FILE` decides which workers exist. Each entry has these fields:
+
+| Field | Meaning |
+|---|---|
+| `id` | Worker ID; must equal the agent's `FORGE_AGENT_ID` |
+| `token_sha256` | SHA-256 of the worker's token, in hex; every worker needs its own long random token |
+| `address` | Literal IP that Caddy uses to reach the apps; names, loopback and link-local addresses are rejected |
+| `cpu`, `memory_bytes` | Most the worker may offer; it can report less |
+| `admin_app` | Whether the worker may run the admin console, which holds the admin token |
+
+To revoke a worker, remove its entry and restart the control plane. Its routes are removed too. Ansible writes the file from the inventory and `vault_forge_agent_tokens`.
+
+App secrets stay encrypted in the database. The control plane decrypts them when a worker claims the task that starts the app; tasks store only the names.
 
 ### Private Repositories
 

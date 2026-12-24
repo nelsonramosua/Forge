@@ -9,7 +9,7 @@ flowchart LR
  subgraph CP["Control Plane - Go"]
     direction TB
         SRV["HTTP Server<br>/webhook - /events SSE<br>/agents - /apps - /repos<br>/deployments - /metrics"]
-        AUTH["Auth / Validation<br>admin token - agent token<br>webhook signature - effective allowlist"]
+        AUTH["Auth / Validation<br>admin token - one token per agent<br>webhook signature - effective allowlist"]
         SCH["Scheduler<br>agent selection<br>stale work sweep<br>retry queue - health reconcile"]
         VAULT["Secret Vault<br>AES-256-GCM<br>repo/owner credentials + app env"]
         DB[("SQLite WAL<br>agents - deployments<br>tasks - events + request_id<br>health - retry state<br>encrypted secrets - repo creds<br>admin-managed allowed repos")]

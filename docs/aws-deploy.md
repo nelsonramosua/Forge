@@ -282,7 +282,7 @@ Generate values:
 
 ```sh
 openssl rand -base64 32   # vault_forge_master_key
-openssl rand -hex 32      # vault_forge_agent_token
+openssl rand -hex 32      # vault_forge_agent_tokens: one per worker
 openssl rand -hex 32      # vault_forge_admin_token
 openssl rand -hex 32      # vault_forge_github_webhook_secret
 openssl rand -base64 24   # vault_grafana_admin_password
