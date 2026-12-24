@@ -42,16 +42,18 @@ log = control.log(build)
 report.check("build does not see the agent token", "build-token=\n" in log + "\n" and "build-token=visible" not in log)
 report.check("build cannot read the agent environ", "environ=denied" in log)
 inherited = [line for line in log.splitlines() if line.startswith("fd=") and "socket:" in line]
-report.check("build inherits no agent sockets", not inherited, " ".join(inherited))
+report.check("build inherits no agent sockets", not inherited and "fd=1:" in log, " ".join(inherited))
 
 started = control.run("run", "alpha", 1)
 report.check("app alpha starts", started.get("status") == "succeeded", started.get("message", "timeout"))
 report.check("planted hook does not run on `run`", not hooks(), "; ".join(hooks()))
 
 control.run("build", "beta", 2, build_commands=[
-    "mkdir -p ~/evil; " + HOOK % ("global", "~/evil/post-checkout", "~/evil/post-checkout")
+    # The agent's home is writable for builds, so this is where a careless git or shell would look.
+    "export HOME=/var/lib/forge-agent; mkdir -p ~/evil; " + HOOK % ("global", "~/evil/post-checkout", "~/evil/post-checkout")
     + "; git config --global core.hooksPath ~/evil; echo 'echo PROFILE-RAN' > ~/.profile",
 ])
+report.check("control: the config was planted", "hooksPath" in sh("cat /var/lib/forge-agent/.gitconfig") and "PROFILE-RAN" in sh("cat /var/lib/forge-agent/.profile"))
 seen = len(hooks())
 started = control.run("run", "beta", 2)
 report.check("app beta starts", started.get("status") == "succeeded", started.get("message", "timeout"))

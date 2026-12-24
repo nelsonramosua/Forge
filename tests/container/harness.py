@@ -172,9 +172,9 @@ class ControlPlane:
             time.sleep(0.05)
         return self.done.get(task_id, {})
 
-    def run(self, kind, app, deployment, **overrides):
+    def run(self, kind, app, deployment, timeout=25, **overrides):
         """Queues one task and waits for it."""
-        return self.wait(self.submit(kind, app, deployment, **overrides))
+        return self.wait(self.submit(kind, app, deployment, **overrides), timeout)
 
     def stop(self, app, deployment):
         """Requests a stop, using the same payload shape as the real control plane."""

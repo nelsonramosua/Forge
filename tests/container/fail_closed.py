@@ -34,11 +34,12 @@ harness.start()
 fails("run without a build is refused", control.run("run", "alpha", 1), "no recorded commit")
 built = control.run("build", "alpha", 1)
 report.check("build succeeds", built.get("status") == "succeeded", built.get("message", "timeout"))
-fails("run with another commit is refused", control.run("run", "alpha", 1, commit_sha="0" * 40), "does not match")
 revision = "%s/alpha/1/revision" % APPS
 content = open(revision).read()
 report.check("the recorded commit belongs to root", os.stat(revision).st_uid == 0 and content == harness.COMMITS["alpha"], content)
 report.check("the tree belongs to the app", os.stat(APPS + "/alpha/1/src").st_uid == 1_000_000_001 and os.stat(APPS + "/alpha/1").st_uid == 0)
+fails("run with another commit is refused", control.run("run", "alpha", 1, commit_sha="0" * 40), "does not match")
+report.check("a refused run leaves no tree", not os.path.exists(APPS + "/alpha/1"))
 
 build = control.submit("build", "alpha", 2, build_commands=['python3 -c "%s" || true' % CONNECT])
 control.wait(build)
@@ -48,7 +49,7 @@ as_forge = subprocess.run(["python3", "-c", CONNECT.replace('\\"', '"')], user="
 report.check("control: the same client is served outside a build", "launcher=answered" in as_forge.stdout, as_forge.stdout.strip() or as_forge.stderr[-80:])
 app = control.submit("run", "alpha", 2, run_command='python3 -c "%s"; exec python3 app.py' % CONNECT)
 report.check("app starts", control.wait(app).get("status") == "succeeded")
-report.check("an app cannot reach the launcher", wait_until(lambda: "Error" in control.log(app)), control.log(app).splitlines()[-1])
+report.check("an app cannot reach the launcher", wait_until(lambda: "PermissionError" in control.log(app)), control.log(app).splitlines()[-1])
 control.stop("alpha", 2)
 
 linked = control.run("build", "alpha", 3, build_commands=["mkdir -p ~/.cache && echo x > ~/.cache/pkg && ln ~/.cache/pkg pkg"])
