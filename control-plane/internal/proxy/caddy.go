@@ -5,11 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
 )
+
+// routePrefix marks the routes that Forge owns.
+const routePrefix = "forge-"
 
 type Caddy struct {
 	adminURL string
@@ -32,71 +37,61 @@ func (c *Caddy) Enabled() bool {
 	return c != nil && c.adminURL != ""
 }
 
-// EnsureRoute performs an idempotent full-config update: fetch current Caddy
-// JSON, remove Forge's previous route for this app, insert the new route first,
-// then POST /load. The mutex serializes these read-modify-write updates so two
-// deployments cannot clobber each other's proxy changes.
-func (c *Caddy) EnsureRoute(ctx context.Context, appName string, host string, dial string) error {
-	if !c.Enabled() {
-		return nil
-	}
+// Route sends the requests for a host to an app.
+type Route struct {
+	App  string
+	Host string
+	Dial string
+}
+
+// Sync makes the routes in Caddy match the wanted ones and leaves every route that Forge did not create. It loads a new configuration only if something differs, for example after Caddy restarted. The wanted routes are read under the lock, so that a slow call cannot put back an old route.
+func (c *Caddy) Sync(ctx context.Context, wanted func(context.Context) ([]Route, error)) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	routes, err := wanted(ctx)
+	if err != nil || !c.Enabled() {
+		return err
+	}
 	cfg, err := c.fetchConfig(ctx)
 	if err != nil {
 		return err
 	}
-	routes := ensureRoutes(cfg)
-	routeID := routeID(appName)
-	filtered := make([]interface{}, 0, len(routes)+1)
+	current := ensureRoutes(cfg)
+	next := make([]interface{}, 0, len(current)+len(routes))
 	for _, route := range routes {
-		if m, ok := route.(map[string]interface{}); ok && m["@id"] == routeID {
-			continue
-		}
-		filtered = append(filtered, route)
+		next = append(next, appRoute(route))
 	}
-	appRoute := map[string]interface{}{
-		"@id": routeID,
+	for _, route := range current {
+		if m, ok := route.(map[string]interface{}); ok {
+			if id, _ := m["@id"].(string); strings.HasPrefix(id, routePrefix) {
+				continue
+			}
+		}
+		next = append(next, route)
+	}
+	if reflect.DeepEqual(current, next) {
+		return nil
+	}
+	setRoutes(cfg, next)
+	return c.putConfig(ctx, cfg)
+}
+
+func appRoute(route Route) map[string]interface{} {
+	return map[string]interface{}{
+		"@id": routePrefix + route.App,
 		"match": []interface{}{
-			map[string]interface{}{"host": []interface{}{host}},
+			map[string]interface{}{"host": []interface{}{route.Host}},
 		},
 		"handle": []interface{}{
 			map[string]interface{}{
 				"handler": "reverse_proxy",
 				"upstreams": []interface{}{
-					map[string]interface{}{"dial": dial},
+					map[string]interface{}{"dial": route.Dial},
 				},
 			},
 		},
 		"terminal": true,
 	}
-	filtered = append([]interface{}{appRoute}, filtered...)
-	setRoutes(cfg, filtered)
-	return c.putConfig(ctx, cfg)
-}
-
-// DeleteRoute removes only the route owned by Forge for the given app name.
-func (c *Caddy) DeleteRoute(ctx context.Context, appName string) error {
-	if !c.Enabled() {
-		return nil
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	cfg, err := c.fetchConfig(ctx)
-	if err != nil {
-		return err
-	}
-	routes := ensureRoutes(cfg)
-	routeID := routeID(appName)
-	filtered := make([]interface{}, 0, len(routes))
-	for _, route := range routes {
-		if m, ok := route.(map[string]interface{}); ok && m["@id"] == routeID {
-			continue
-		}
-		filtered = append(filtered, route)
-	}
-	setRoutes(cfg, filtered)
-	return c.putConfig(ctx, cfg)
 }
 
 func (c *Caddy) fetchConfig(ctx context.Context) (map[string]interface{}, error) {
@@ -141,7 +136,9 @@ func (c *Caddy) putConfig(ctx context.Context, cfg map[string]interface{}) error
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("caddy POST /load returned %s", resp.Status)
+		// Caddy explains why it refused a configuration.
+		reason, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("caddy POST /load returned %s: %s", resp.Status, strings.TrimSpace(string(reason)))
 	}
 	return nil
 }
@@ -192,9 +189,4 @@ func ensureMap(parent map[string]interface{}, key string) map[string]interface{}
 	child := map[string]interface{}{}
 	parent[key] = child
 	return child
-}
-
-func routeID(appName string) string {
-	replacer := strings.NewReplacer(" ", "-", "/", "-", "_", "-")
-	return "forge-" + replacer.Replace(strings.ToLower(appName))
 }

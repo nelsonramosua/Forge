@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"forge/control-plane/internal/config"
+	"forge/control-plane/internal/forgeyaml"
 	"forge/control-plane/internal/store"
 )
 
@@ -71,12 +72,15 @@ func (s *Server) eligibleAgents(agents []store.Agent, appName string) []store.Ag
 
 // claimedPayload turns the stored payload into the one sent to the agent. Only a task that starts an app receives secrets.
 func (s *Server) claimedPayload(ctx context.Context, task *store.Task) (map[string]interface{}, error) {
+	if task.Action() == "stop" {
+		return s.stopPayload(ctx, task)
+	}
 	var payload map[string]interface{}
 	if err := json.Unmarshal([]byte(task.PayloadJSON), &payload); err != nil {
 		return nil, err
 	}
 	env, size := make(map[string]string), 0
-	if task.Type == "run" && taskAction(task.PayloadJSON) != "stop" {
+	if task.Type == "run" {
 		appName, _ := payload["app_name"].(string)
 		keys, _ := payload["env_keys"].([]interface{})
 		for _, item := range keys {
@@ -103,14 +107,24 @@ func (s *Server) claimedPayload(ctx context.Context, task *store.Task) (map[stri
 	return payload, nil
 }
 
-// failClaimedTask ends a task that was claimed but cannot be sent, so that it does not wait for its lease to expire.
-func (s *Server) failClaimedTask(ctx context.Context, task *store.Task, reason string) error {
-	if err := s.store.CompleteTask(ctx, task.ID, "failed"); err != nil {
-		return err
-	}
+// stopPayload builds a stop from the deployment alone, so that nothing in its manifest can keep it from being stopped.
+func (s *Server) stopPayload(ctx context.Context, task *store.Task) (map[string]interface{}, error) {
 	deployment, ok, err := s.store.GetDeployment(ctx, task.DeploymentID)
-	if err != nil || !ok {
-		return err
+	if err != nil {
+		return nil, err
 	}
-	return s.markDeploymentFailed(ctx, deployment, reason, taskAction(task.PayloadJSON) != "stop")
+	if !ok {
+		return nil, fmt.Errorf("deployment %d not found", task.DeploymentID)
+	}
+	payload, err := s.taskPayload(ctx, deployment, forgeyaml.Config{})
+	if err != nil {
+		return nil, err
+	}
+	delete(payload, "env_keys")
+	payload["action"] = "stop"
+	payload["build_commands"] = []string{}
+	payload["env"] = map[string]string{}
+	// The agent requires these fields in every task.
+	payload["health"] = map[string]interface{}{"path": "/", "interval_ms": 1, "timeout_ms": 1, "retries": 1}
+	return payload, nil
 }

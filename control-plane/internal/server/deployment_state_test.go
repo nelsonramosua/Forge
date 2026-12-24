@@ -29,6 +29,7 @@ type caddyAdminMock struct {
 
 	mu           sync.Mutex
 	lastLoadBody []byte
+	config       []byte
 
 	server *httptest.Server
 }
@@ -36,7 +37,7 @@ type caddyAdminMock struct {
 func newCaddyAdminMock(t *testing.T, failLoad bool) *caddyAdminMock {
 	t.Helper()
 
-	m := &caddyAdminMock{failLoad: failLoad}
+	m := &caddyAdminMock{failLoad: failLoad, config: []byte(`{"apps":{"http":{"servers":{"srv0":{"listen":[":80"],"routes":[]}}}}}`)}
 	mux := http.NewServeMux()
 
 	// Caddy client does GET {adminURL}/config/
@@ -47,19 +48,9 @@ func newCaddyAdminMock(t *testing.T, failLoad bool) *caddyAdminMock {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		// Minimal config with empty routes.
-		_, _ = w.Write([]byte(`{
-			"apps":{
-				"http":{
-					"servers":{
-						"srv0":{
-							"listen":[":80"],
-							"routes":[]
-						}
-					}
-				}
-			}
-		}`))
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		_, _ = w.Write(m.config)
 	})
 
 	// Caddy client does POST {adminURL}/load
@@ -72,8 +63,12 @@ func newCaddyAdminMock(t *testing.T, failLoad bool) *caddyAdminMock {
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		m.mu.Lock()
 		m.lastLoadBody = append(m.lastLoadBody[:0], body...)
+		failLoad := m.failLoad
+		if !failLoad {
+			m.config = append([]byte(nil), body...)
+		}
 		m.mu.Unlock()
-		if m.failLoad {
+		if failLoad {
 			http.Error(w, "caddy load error", http.StatusInternalServerError)
 			return
 		}
@@ -95,7 +90,7 @@ func (m *caddyAdminMock) LastLoadBody() []byte {
 	return append([]byte(nil), m.lastLoadBody...)
 }
 
-func TestFinishRunTaskStopsAllPreviousRunningDeploymentsForHost(t *testing.T) {
+func TestSyncRoutesStopsAllOlderRunningDeployments(t *testing.T) {
 	ctx := context.Background()
 	srv, st := newDeploymentStateTestServer(t, "")
 	if err := st.UpsertAgent(ctx, store.Agent{ID: "worker-1", Hostname: "worker-1", Address: "127.0.0.1"}); err != nil {
@@ -129,105 +124,18 @@ func TestFinishRunTaskStopsAllPreviousRunningDeploymentsForHost(t *testing.T) {
 		RepoURL:         "https://github.com/example/app.git",
 		CommitSHA:       "3333333333333333333333333333333333333333",
 		Branch:          "main",
-		Status:          "deploying",
+		Status:          "running",
 		ConfigJSON:      configJSON,
 		AssignedAgentID: "worker-1",
 		Host:            "app.nforge.space",
 		TargetPort:      21003,
 	})
-	if err := srv.finishRunTask(ctx, current, "worker-1"); err != nil {
+	if err := srv.syncRoutes(ctx); err != nil {
 		t.Fatal(err)
 	}
 	assertDeploymentStatus(t, st, current.ID, "running")
 	assertDeploymentStatus(t, st, first.ID, "stopping")
 	assertDeploymentStatus(t, st, second.ID, "stopping")
-}
-
-func TestFinishRunTaskEnsureRouteFailureMarksDeploymentFailed(t *testing.T) {
-	ctx := context.Background()
-
-	caddy := newCaddyAdminMock(t, true)
-	srv, st := newDeploymentStateTestServer(t, caddy.URL())
-
-	if err := st.UpsertAgent(ctx, store.Agent{ID: "worker-1", Hostname: "worker-1", Address: "127.0.0.1"}); err != nil {
-		t.Fatal(err)
-	}
-
-	configJSON := testForgeConfigJSON(t, "app")
-	current := createDeploymentForStateTest(t, st, store.Deployment{
-		AppName:         "app",
-		RepoURL:         "https://github.com/example/app.git",
-		CommitSHA:       "3333333333333333333333333333333333333333",
-		Branch:          "main",
-		Status:          "deploying",
-		ConfigJSON:      configJSON,
-		AssignedAgentID: "worker-1",
-		Host:            "app.nforge.space",
-		TargetPort:      21003,
-	})
-
-	err := srv.finishRunTask(ctx, current, "worker-1")
-	if err == nil {
-		t.Fatal("expected finishRunTask to fail")
-	}
-	assertDeploymentStatus(t, st, current.ID, "failed")
-	if atomic.LoadInt32(&caddy.loadCalls) == 0 {
-		t.Fatalf("expected caddy /load to be called")
-	}
-}
-
-func TestRetryDueFailedDeploymentsQueuesLatestFailedDeploymentOnly(t *testing.T) {
-	ctx := context.Background()
-	srv, st := newDeploymentStateTestServer(t, "")
-
-	olderFailed := createDeploymentForStateTest(t, st, store.Deployment{
-		AppName:    "app-old",
-		RepoURL:    "https://github.com/example/app-old.git",
-		CommitSHA:  "1111111111111111111111111111111111111111",
-		Branch:     "main",
-		Status:     "failed",
-		ConfigJSON: testForgeConfigJSON(t, "app-old"),
-		Host:       "app-old.nforge.space",
-	})
-	if err := st.UpsertDeploymentRetryState(ctx, olderFailed.ID, 1, time.Now().Add(-time.Minute), "temporary failure"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := st.CreateDeployment(ctx, store.Deployment{
-		AppName:    "app-old",
-		RepoURL:    "https://github.com/example/app-old.git",
-		CommitSHA:  "2222222222222222222222222222222222222222",
-		Branch:     "main",
-		Status:     "running",
-		ConfigJSON: testForgeConfigJSON(t, "app-old"),
-		Host:       "app-old.nforge.space",
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	latestFailed := createDeploymentForStateTest(t, st, store.Deployment{
-		AppName:    "app-new",
-		RepoURL:    "https://github.com/example/app-new.git",
-		CommitSHA:  "3333333333333333333333333333333333333333",
-		Branch:     "main",
-		Status:     "failed",
-		ConfigJSON: testForgeConfigJSON(t, "app-new"),
-		Host:       "app-new.nforge.space",
-	})
-	if err := st.UpsertDeploymentRetryState(ctx, latestFailed.ID, 1, time.Now().Add(-time.Minute), "temporary failure"); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := srv.retryDueFailedDeployments(ctx, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-
-	assertDeploymentStatus(t, st, olderFailed.ID, "failed")
-	assertDeploymentStatus(t, st, latestFailed.ID, "pending")
-	if _, ok, err := st.DeploymentRetryStateByDeploymentID(ctx, latestFailed.ID); err != nil {
-		t.Fatal(err)
-	} else if !ok {
-		t.Fatal("expected retry state to remain after auto retry")
-	}
 }
 
 func TestReconcileRunningDeploymentsMarksUnhealthyDeploymentFailed(t *testing.T) {
@@ -263,7 +171,6 @@ func TestReconcileRunningDeploymentsMarksUnhealthyDeploymentFailed(t *testing.T)
 		Host:            "healthy.nforge.space",
 		TargetPort:      healthyPort,
 	})
-	_ = healthy
 
 	unhealthy := createDeploymentForStateTest(t, st, store.Deployment{
 		AppName:         "unhealthy",
@@ -277,11 +184,8 @@ func TestReconcileRunningDeploymentsMarksUnhealthyDeploymentFailed(t *testing.T)
 		TargetPort:      deadPort,
 	})
 
-	if err := srv.reconcileRunningDeployments(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	assertDeploymentStatus(t, st, unhealthy.ID, "failed")
+	reconcileUntilFailed(t, srv, st, unhealthy.ID)
+	assertDeploymentStatus(t, st, healthy.ID, "running")
 }
 
 func TestReconcileRunningDeploymentsKeepsRunningDeploymentWhenAgentOffline(t *testing.T) {
@@ -348,11 +252,7 @@ func TestReconcileRunningDeploymentsDeletesRouteForAppWhenNoOtherRunningDeployme
 		TargetPort:      deadPort,
 	})
 
-	if err := srv.reconcileRunningDeployments(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	assertDeploymentStatus(t, st, current.ID, "failed")
+	reconcileUntilFailed(t, srv, st, current.ID)
 	if atomic.LoadInt32(&caddy.loadCalls) == 0 {
 		t.Fatalf("expected caddy /load to be called by DeleteRoute cleanup")
 	}
@@ -407,11 +307,7 @@ func TestReconcileRunningDeploymentsRestoresRouteToLatestHealthyDeployment(t *te
 		TargetPort:      deadPort,
 	})
 
-	if err := srv.reconcileRunningDeployments(ctx); err != nil {
-		t.Fatal(err)
-	}
-
-	assertDeploymentStatus(t, st, current.ID, "failed")
+	reconcileUntilFailed(t, srv, st, current.ID)
 	assertDeploymentStatus(t, st, healthy.ID, "running")
 
 	body := caddy.LastLoadBody()
@@ -441,8 +337,23 @@ func newDeploymentStateTestServer(t *testing.T, caddyAdminURL string) (*Server, 
 	return srv, st
 }
 
+// reconcileUntilFailed checks that a deployment fails in the third round and not before.
+func reconcileUntilFailed(t *testing.T, srv *Server, st *store.Store, id int64) {
+	t.Helper()
+	for range 3 {
+		assertDeploymentStatus(t, st, id, "running")
+		if err := srv.reconcileRunningDeployments(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertDeploymentStatus(t, st, id, "failed")
+}
+
 func createDeploymentForStateTest(t *testing.T, st *store.Store, deployment store.Deployment) store.Deployment {
 	t.Helper()
+	if deployment.AssignedAgentID != "" {
+		deployment.AgentState = store.AgentStateStarted
+	}
 	created, err := st.CreateDeployment(context.Background(), deployment)
 	if err != nil {
 		t.Fatal(err)

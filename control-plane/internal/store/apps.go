@@ -45,9 +45,10 @@ func claimApp(ctx context.Context, tx *sql.Tx, name string, repo string) error {
 	return nil
 }
 
-// CreateDeploymentForRepo claims the app name and creates the deployment together. A webhook passes the hash of its body: the same body creates another deployment only if the previous one failed.
+// CreateDeploymentForRepo claims the app name, creates the deployment and stops the older ones that are not running yet, all together. A webhook passes the hash of its body: the same body creates another deployment only if the previous one failed.
 func (s *Store) CreateDeploymentForRepo(ctx context.Context, repo string, delivery string, d Deployment) (Deployment, error) {
-	err := s.inTx(ctx, func(tx *sql.Tx) error {
+	_, err := s.transition(ctx, func(t *transition) error {
+		tx := t.tx
 		if err := claimApp(ctx, tx, d.AppName, repo); err != nil {
 			return err
 		}
@@ -61,7 +62,15 @@ func (s *Store) CreateDeploymentForRepo(ctx context.Context, repo string, delive
 				return ErrAlreadyDelivered
 			}
 		}
-		var err error
+		unfinished, err := t.deployments(`SELECT * FROM deployments WHERE app_name=? AND status IN ('pending', 'building', 'deploying');`, d.AppName)
+		if err != nil {
+			return err
+		}
+		for i := range unfinished {
+			if err := t.stop(&unfinished[i]); err != nil {
+				return err
+			}
+		}
 		if d, err = insertDeployment(ctx, tx, d); err != nil || delivery == "" {
 			return err
 		}

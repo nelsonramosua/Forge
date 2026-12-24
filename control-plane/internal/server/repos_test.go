@@ -104,7 +104,7 @@ func TestWebhookDeploysOnlyTheBranchTipOnce(t *testing.T) {
 	if count := deploymentCount(t, st); count != 1 {
 		t.Fatalf("the same event created %d deployments", count)
 	}
-	if err := st.UpdateDeploymentStatus(context.Background(), 1, "failed"); err != nil {
+	if _, err := st.FailDeployment(context.Background(), 1, "pending", "test", false); err != nil {
 		t.Fatal(err)
 	}
 	if res := pushEvent(t, handler, "example/app", head, secret); res.Code != http.StatusAccepted || deploymentCount(t, st) != 2 {
@@ -157,7 +157,7 @@ func TestAppNameBelongsToItsFirstRepository(t *testing.T) {
 	if owner, _, err := st.AppOwner(ctx, "app"); err != nil || owner != "example/app" {
 		t.Fatalf("a refused release changed the owner to %q (%v)", owner, err)
 	}
-	if err := st.UpdateDeploymentStatus(ctx, 1, "failed"); err != nil {
+	if _, err := st.FailDeployment(ctx, 1, "pending", "test", false); err != nil {
 		t.Fatal(err)
 	}
 	if code := doJSON(handler, http.MethodDelete, "/api/v1/apps/app", "", "admin-token").Code; code != http.StatusOK {
@@ -166,15 +166,12 @@ func TestAppNameBelongsToItsFirstRepository(t *testing.T) {
 	if keys, err := st.ListSecretKeys(ctx, "app"); err != nil || len(keys) != 0 {
 		t.Fatalf("secrets survived the release: %v (%v)", keys, err)
 	}
-	if code := deploy("example/private"); code != http.StatusAccepted {
-		t.Fatalf("a released name cannot be used: %d", code)
-	}
 
 	// The first owner's old deployment must not come back under a name it no longer owns.
-	if err := st.UpdateDeploymentStatus(ctx, 2, "failed"); err != nil {
+	if err := st.ClaimApp(ctx, "app", "example/private"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.RetryDeployment(ctx, 1); err != nil {
+	if _, err := st.RetryDeployment(ctx, 1); err != nil {
 		t.Fatal(err)
 	}
 	srv.cfg.MaxScheduleBatch = 10
@@ -182,6 +179,9 @@ func TestAppNameBelongsToItsFirstRepository(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDeploymentStatus(t, st, 1, "failed")
+	if code := deploy("example/private"); code != http.StatusAccepted {
+		t.Fatalf("a released name cannot be used: %d", code)
+	}
 }
 
 func TestManifestMustBeASmallRegularFile(t *testing.T) {

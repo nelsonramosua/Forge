@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"forge/control-plane/internal/config"
+	"forge/control-plane/internal/forgeyaml"
 	"forge/control-plane/internal/store"
 )
 
@@ -154,8 +155,8 @@ func TestUnreadableSecretFailsTheDeployment(t *testing.T) {
 	srv, handler, st := newRepoCredentialTestServer(t)
 	setTestSecret(t, srv, st, "another-app:API_KEY")
 	task := claimableTask(t, st, "run", `{"app_name":"app","env_keys":["API_KEY"]}`)
-	if res := doJSON(handler, http.MethodGet, "/api/v1/agents/worker-1/tasks", "", "agent-token"); res.Code != http.StatusNoContent {
-		t.Fatalf("claim: %d %s", res.Code, res.Body)
+	if res := doJSON(handler, http.MethodGet, "/api/v1/agents/worker-1/tasks", "", "agent-token"); !strings.Contains(res.Body.String(), `"action":"stop"`) {
+		t.Fatalf("got %d %s, want the stop that follows the failure", res.Code, res.Body)
 	}
 	assertDeploymentStatus(t, st, task.DeploymentID, "failed")
 }
@@ -163,8 +164,7 @@ func TestUnreadableSecretFailsTheDeployment(t *testing.T) {
 func TestStoredPayloadHoldsSecretNamesOnly(t *testing.T) {
 	srv, _, st := newRepoCredentialTestServer(t)
 	setTestSecret(t, srv, st, "app:API_KEY")
-	appConfig, _ := parseDeploymentConfig(testForgeConfigJSON(t, "app"))
-	appConfig.Env = []string{"API_KEY"}
+	appConfig := forgeyaml.Config{Name: "app", Env: []string{"API_KEY"}}
 	payload, err := srv.taskPayload(context.Background(), store.Deployment{ID: 1, AppName: "app"}, appConfig)
 	if err != nil {
 		t.Fatal(err)
@@ -232,7 +232,7 @@ func TestRemovedAgentIsNotUsed(t *testing.T) {
 func TestHeartbeatRenewsOnlyTheAgentsOwnLease(t *testing.T) {
 	ctx := context.Background()
 	srv, handler, st := newRepoCredentialTestServer(t)
-	srv.cfg.TaskLeaseTimeout, srv.cfg.DeploymentLeaseTimeout = 30*time.Millisecond, 30*time.Millisecond
+	srv.cfg.TaskLeaseTimeout = 30 * time.Millisecond
 	task := claimableTask(t, st, "build", `{}`)
 	if err := st.UpsertAgent(ctx, store.Agent{ID: "worker-2", Hostname: "worker-2"}); err != nil {
 		t.Fatal(err)
@@ -281,8 +281,8 @@ func TestSecretLimits(t *testing.T) {
 		}
 	}
 	task := claimableTask(t, st, "run", `{"app_name":"app","env_keys":["A","B","C"]}`)
-	if res := doJSON(handler, http.MethodGet, "/api/v1/agents/worker-1/tasks", "", "agent-token"); res.Code != http.StatusNoContent {
-		t.Fatalf("oversized environment was sent: %d", res.Code)
+	if res := doJSON(handler, http.MethodGet, "/api/v1/agents/worker-1/tasks", "", "agent-token"); !strings.Contains(res.Body.String(), `"action":"stop"`) {
+		t.Fatalf("got %d, want the stop that follows the failure", res.Code)
 	}
 	assertDeploymentStatus(t, st, task.DeploymentID, "failed")
 }

@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 func TestStoreDeploymentAndTaskLifecycle(t *testing.T) {
@@ -39,37 +38,14 @@ func TestStoreDeploymentAndTaskLifecycle(t *testing.T) {
 	if deployment.ID == 0 {
 		t.Fatal("expected deployment id")
 	}
-	if err := st.UpdateDeploymentAssignment(ctx, deployment.ID, "worker-1", "building"); err != nil {
+	if _, err := st.AssignDeployment(ctx, deployment.ID, "worker-1", "{}"); err != nil {
 		t.Fatal(err)
-	}
-	if err := st.SetDeploymentTargetPort(ctx, deployment.ID, 20000); err != nil {
-		t.Fatal(err)
-	}
-	ports, err := st.UsedTargetPorts(ctx, "worker-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ports[20000] {
-		t.Fatalf("expected target port to be tracked, got %+v", ports)
-	}
-	task, err := st.CreateTask(ctx, Task{
-		DeploymentID: deployment.ID,
-		AgentID:      "worker-1",
-		Type:         "build",
-		Status:       "pending",
-		PayloadJSON:  "{}",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if task.ID == 0 {
-		t.Fatal("expected task id")
 	}
 	claimed, err := st.ClaimNextTask(ctx, "worker-1")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if claimed == nil || claimed.ID != task.ID || claimed.Status != "in_progress" {
+	if claimed == nil || claimed.DeploymentID != deployment.ID || claimed.Status != "in_progress" {
 		t.Fatalf("unexpected claimed task: %+v", claimed)
 	}
 	active, err := st.ActiveTaskCountsByAgent(ctx)
@@ -79,11 +55,22 @@ func TestStoreDeploymentAndTaskLifecycle(t *testing.T) {
 	if active["worker-1"] != 1 {
 		t.Fatalf("expected one active task for worker-1, got %+v", active)
 	}
-	if err := st.CompleteTask(ctx, task.ID, "succeeded"); err != nil {
+	finish := func(id int64) error {
+		_, err := st.FinishTask(ctx, id, Outcome{Succeeded: true, Port: 20000, RunPayload: "{}"})
+		return err
+	}
+	if err := finish(claimed.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.CompleteTask(ctx, task.ID, "succeeded"); err != ErrTaskAlreadyCompleted {
+	if err := finish(claimed.ID); err != ErrTaskAlreadyCompleted {
 		t.Fatalf("expected ErrTaskAlreadyCompleted, got %v", err)
+	}
+	ports, err := st.UsedTargetPorts(ctx, "worker-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ports[20000] {
+		t.Fatalf("expected target port to be tracked, got %+v", ports)
 	}
 	counts, err := st.TaskCounts(ctx)
 	if err != nil {
@@ -151,122 +138,6 @@ func TestAllowedRepoLifecycle(t *testing.T) {
 	}
 	if len(repos) != 0 {
 		t.Fatalf("expected allowed repo to be deleted, got %+v", repos)
-	}
-}
-
-func TestDeploymentRetryStateLifecycle(t *testing.T) {
-	ctx := context.Background()
-	st, err := Open(filepath.Join(t.TempDir(), "forge.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	deployment, err := st.CreateDeployment(ctx, Deployment{
-		AppName:    "myapp",
-		RepoURL:    "https://example.com/repo.git",
-		CommitSHA:  "abc123",
-		Branch:     "main",
-		Status:     "pending",
-		ConfigJSON: "{}",
-		Host:       "myapp.forge.localhost",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := st.UpdateDeploymentStatus(ctx, deployment.ID, "failed"); err != nil {
-		t.Fatal(err)
-	}
-	nextRetryAt := time.Now().Add(5 * time.Minute)
-	if err := st.UpsertDeploymentRetryState(ctx, deployment.ID, 2, nextRetryAt, "temporary failure"); err != nil {
-		t.Fatal(err)
-	}
-	state, ok, err := st.DeploymentRetryStateByDeploymentID(ctx, deployment.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ok {
-		t.Fatal("expected retry state to exist")
-	}
-	if state.AttemptCount != 2 || state.LastFailureReason != "temporary failure" || state.NextRetryAt.IsZero() {
-		t.Fatalf("unexpected retry state: %+v", state)
-	}
-	if err := st.QueueDeploymentRetry(ctx, deployment.ID); err != nil {
-		t.Fatal(err)
-	}
-	queued, ok, err := st.GetDeployment(ctx, deployment.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ok || queued.Status != "pending" {
-		t.Fatalf("expected deployment to be requeued, got %+v", queued)
-	}
-	state, ok, err = st.DeploymentRetryStateByDeploymentID(ctx, deployment.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !ok || state.AttemptCount != 2 {
-		t.Fatalf("expected retry state to be preserved on auto retry, got ok=%v state=%+v", ok, state)
-	}
-	if err := st.UpdateDeploymentStatus(ctx, deployment.ID, "failed"); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.RetryDeployment(ctx, deployment.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok, err := st.DeploymentRetryStateByDeploymentID(ctx, deployment.ID); err != nil {
-		t.Fatal(err)
-	} else if ok {
-		t.Fatal("expected retry state to be cleared after manual retry")
-	}
-}
-
-func TestRunningDeploymentsByHostExcludingReturnsAllStaleRunning(t *testing.T) {
-	ctx := context.Background()
-	st, err := Open(filepath.Join(t.TempDir(), "forge.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	first, err := st.CreateDeployment(ctx, Deployment{
-		AppName:   "app",
-		RepoURL:   "https://example.com/repo.git",
-		CommitSHA: "abc123",
-		Branch:    "main",
-		Status:    "running",
-		Host:      "app.forge.localhost",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := st.CreateDeployment(ctx, Deployment{
-		AppName:   "app",
-		RepoURL:   "https://example.com/repo.git",
-		CommitSHA: "def456",
-		Branch:    "main",
-		Status:    "running",
-		Host:      "app.forge.localhost",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	current, err := st.CreateDeployment(ctx, Deployment{
-		AppName:   "app",
-		RepoURL:   "https://example.com/repo.git",
-		CommitSHA: "fedcba",
-		Branch:    "main",
-		Status:    "running",
-		Host:      "app.forge.localhost",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	deployments, err := st.RunningDeploymentsByHostExcluding(ctx, "app.forge.localhost", current.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(deployments) != 2 {
-		t.Fatalf("expected two previous running deployments, got %+v", deployments)
-	}
-	if deployments[0].ID != second.ID || deployments[1].ID != first.ID {
-		t.Fatalf("expected newest previous deployments first, got %+v", deployments)
 	}
 }
 
@@ -386,7 +257,7 @@ func TestMigrationsRunOnceAndRefuseNewerDatabases(t *testing.T) {
 			t.Fatal(err)
 		}
 		var version int
-		if err := st.db.QueryRow(`PRAGMA user_version;`).Scan(&version); err != nil || version != 6 {
+		if err := st.db.QueryRow(`PRAGMA user_version;`).Scan(&version); err != nil || version != 7 {
 			t.Fatalf("version %d, error %v", version, err)
 		}
 		_ = st.Close()
