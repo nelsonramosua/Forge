@@ -28,3 +28,4 @@ infra/terraform/**/*.tfvars.json
 *.pem
 *.key
 .ansible/
+launcher/target/

@@ -1,0 +1,189 @@
+//! Request format of the launcher socket. Every request is hostile input until `validate` has accepted it, and none carries a path.
+
+use serde::Deserialize;
+use std::collections::BTreeMap;
+
+/// Largest accepted request, in bytes.
+pub const MAX_REQUEST: usize = 128 * 1024;
+/// First host UID used for apps; a deployment's UID is this base plus its ID.
+pub const UID_BASE: u32 = 1_000_000_000;
+const MAX_DEPLOYMENT: u32 = 999_999_999;
+const MAX_ENV: usize = 128;
+
+/// Identifies one deployment of one app.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    pub app: String,
+    pub deployment: u32,
+}
+
+/// Everything needed to start an app.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunSpec {
+    pub target: Target,
+    pub commit: String,
+    pub command: String,
+    pub env: BTreeMap<String, String>,
+    pub port: u16,
+    pub memory_bytes: u64,
+    pub cpu: f64,
+    pub task_id: i64,
+    pub request_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    /// Removes whatever is left of a deployment and creates an empty tree for the agent to clone into.
+    Prepare { target: Target },
+    /// Gives a built tree to the app's UID and records its commit.
+    Handoff { target: Target, commit: String },
+    /// Starts an app from a tree that was handed over.
+    Run(Box<RunSpec>),
+    /// Reports whether an app is running.
+    Status { target: Target },
+    /// Returns the next chunk of buffered app output.
+    Logs {},
+    /// Kills an app and removes its tree.
+    Stop { target: Target },
+}
+
+impl Target {
+    /// Returns the UID and GID the app runs under.
+    pub fn uid(&self) -> u32 {
+        UID_BASE + self.deployment
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        let safe = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+        let bytes = self.app.as_bytes();
+        if bytes.is_empty() || bytes.len() > 128 || !bytes[0].is_ascii_alphanumeric() || !bytes.iter().all(|b| safe(*b)) {
+            return Err("invalid app name".into());
+        }
+        if self.deployment == 0 || self.deployment > MAX_DEPLOYMENT {
+            return Err("deployment id out of range".into());
+        }
+        Ok(())
+    }
+}
+
+fn validate_commit(commit: &str) -> Result<(), String> {
+    if matches!(commit.len(), 40 | 64) && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err("invalid commit sha".into())
+    }
+}
+
+fn valid_env_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    !bytes.is_empty() && bytes.len() <= 128 && !bytes[0].is_ascii_digit() && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+impl RunSpec {
+    fn validate(&self) -> Result<(), String> {
+        self.target.validate()?;
+        validate_commit(&self.commit)?;
+        if self.command.is_empty() || self.command.contains('\0') {
+            return Err("invalid command".into());
+        }
+        if self.env.len() > MAX_ENV {
+            return Err("too many environment variables".into());
+        }
+        if self.env.iter().any(|(key, value)| !valid_env_key(key) || value.contains('\0')) {
+            return Err("invalid environment variable".into());
+        }
+        if self.port < 1024 {
+            return Err("invalid port".into());
+        }
+        if self.memory_bytes < 1 << 20 {
+            return Err("memory limit is missing or too small".into());
+        }
+        if !self.cpu.is_finite() || self.cpu < 0.01 || self.cpu > 1024.0 {
+            return Err("cpu limit is missing or out of range".into());
+        }
+        if self.request_id.len() > 256 {
+            return Err("request id is too long".into());
+        }
+        Ok(())
+    }
+}
+
+impl Request {
+    /// Parses and validates one request.
+    pub fn parse(raw: &[u8]) -> Result<Self, String> {
+        // serde errors can quote field values, which may be secrets, so only the position is reported.
+        let request: Request = serde_json::from_slice(raw).map_err(|e| format!("malformed request at column {}", e.column()))?;
+        match &request {
+            Request::Prepare { target } | Request::Status { target } | Request::Stop { target } => target.validate()?,
+            Request::Handoff { target, commit } => {
+                target.validate()?;
+                validate_commit(commit)?;
+            }
+            Request::Run(spec) => spec.validate()?,
+            Request::Logs {} => {}
+        }
+        Ok(request)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn run(extra: &str, app: &str, deployment: &str) -> String {
+        format!(
+            r#"{{"run":{{"target":{{"app":"{app}","deployment":{deployment}}},"commit":"{SHA}","command":"true","env":{{"KEY":"v"}},"port":20000,"memory_bytes":67108864,"cpu":0.5,"task_id":1,"request_id":"r"{extra}}}}}"#
+        )
+    }
+
+    #[test]
+    fn accepts_a_complete_run_request() {
+        let Ok(Request::Run(spec)) = Request::parse(run("", "shop", "7").as_bytes()) else {
+            panic!("rejected")
+        };
+        assert_eq!(spec.target.uid(), UID_BASE + 7);
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_operations() {
+        assert!(Request::parse(run(r#","path":"/etc""#, "shop", "7").as_bytes()).is_err());
+        assert!(Request::parse(br#"{"stop":{"target":{"app":"a","deployment":1,"uid":0}}}"#).is_err());
+        assert!(Request::parse(br#"{"exec":{}}"#).is_err());
+    }
+
+    #[test]
+    fn rejects_unsafe_targets() {
+        for app in ["", ".", "..", "../x", "a/b", "-a", "a b", "a\\u0000"] {
+            assert!(Request::parse(run("", app, "7").as_bytes()).is_err(), "{app}");
+        }
+        for deployment in ["0", "-1", "1000000000", "4294967296", "1.5"] {
+            assert!(Request::parse(run("", "shop", deployment).as_bytes()).is_err(), "{deployment}");
+        }
+    }
+
+    #[test]
+    fn rejects_missing_limits_and_bad_values() {
+        let good = run("", "shop", "7");
+        for (from, to) in [
+            ("67108864", "0"),
+            ("\"cpu\":0.5", "\"cpu\":0"),
+            ("\"KEY\"", "\"BAD=KEY\""),
+            ("\"KEY\"", "\"1KEY\""),
+            ("20000", "80"),
+            (SHA, "--help"),
+        ] {
+            assert!(Request::parse(good.replace(from, to).as_bytes()).is_err(), "{to}");
+        }
+    }
+
+    #[test]
+    fn errors_do_not_quote_request_contents() {
+        let error = Request::parse(br#"{"stop":{"target":{"app":"a","deployment":"FAKE-secret"}}}"#).unwrap_err();
+        assert!(!error.contains("FAKE-secret"), "{error}");
+    }
+}

@@ -1,0 +1,33 @@
+[Unit]
+Description=Forge app launcher
+Before=forge-agent.service
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/forge-launcher
+Restart=always
+RestartSec=2
+# Apps live in this unit's cgroup: they stop with the launcher and share its address filter.
+Delegate=yes
+KillMode=control-group
+TimeoutStopSec=6
+StateDirectory=forge-apps
+StateDirectoryMode=0755
+RuntimeDirectory=forge-launcher
+RuntimeDirectoryMode=0755
+UMask=0022
+LimitNOFILE=65536
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN CAP_DAC_OVERRIDE
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectClock=true
+PrivateDevices=true
+RestrictRealtime=true
+LockPersonality=true
+IPAddressDeny=169.254.169.254/32
+IPAddressDeny=fd00:ec2::254/128
+
+[Install]
+WantedBy=multi-user.target
