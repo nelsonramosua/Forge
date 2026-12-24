@@ -59,7 +59,7 @@ func FromEnv() (Config, error) {
 		TaskPollTimeout:        envDuration("FORGE_TASK_POLL_TIMEOUT", 25*time.Second),
 		DeploymentLeaseTimeout: envDuration("FORGE_DEPLOYMENT_LEASE_TIMEOUT", 15*time.Minute),
 		TaskLeaseTimeout:       envDuration("FORGE_TASK_LEASE_TIMEOUT", 15*time.Minute),
-		DefaultAgentRoot:       env("FORGE_AGENT_APP_ROOT", "/var/lib/forge-agent/apps"),
+		DefaultAgentRoot:       env("FORGE_AGENT_APP_ROOT", "/var/lib/forge-apps"),
 		AppPortStart:           envInt("FORGE_APP_PORT_START", 20000),
 		AppPortEnd:             envInt("FORGE_APP_PORT_END", 39999),
 		AllowedRepos:           envList("FORGE_ALLOWED_REPOS"),
