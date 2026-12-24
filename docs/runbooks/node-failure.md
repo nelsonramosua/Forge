@@ -28,6 +28,11 @@
    `ansible-playbook -i infra/ansible/inventory.ini infra/ansible/playbook.yml`
 3. Re-send the GitHub webhook or push a no-op commit for deployments that stayed pending longer than the SLO window.
 
+## Reading the agent log
+
+- `heartbeat failed (status 0)`: the control plane cannot be reached. `status 401`: the token is not enrolled.
+- `cannot report task N`: the task is done, and the agent repeats the report until it is accepted. It takes no other work in the meantime.
+
 ## Prevention
 
 - Keep at least two workers online for production.

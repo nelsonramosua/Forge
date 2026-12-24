@@ -38,6 +38,7 @@ The other container tests use a fake control plane and can run at the same time:
 tests/container/run.sh isolation.py    # apps and hostile builds try to reach tokens, secrets, files and processes
 tests/container/run.sh lifecycle.py    # limits, logs, stop, agent and launcher restarts
 tests/container/run.sh builds.py       # build limits, timeouts, output, agent crash
+tests/container/run.sh protocol.py     # heartbeats, lost reports, damaged responses, limits
 tests/container/run.sh trees.py        # hostile and large trees, state that must not pass between apps
 tests/container/run.sh fail_closed.py  # refused requests, and hosts without cgroups, namespaces or a recent kernel
 ```

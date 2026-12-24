@@ -186,6 +186,7 @@ A single-process, poll-driven worker. Key design points:
 - **HTTP client**: hand-rolled over raw TCP sockets (`connect_tcp` -> `SO_RCVTIMEO`/`SO_SNDTIMEO` 30s). No libcurl dependency.
 - **JSON parser**: custom recursive-descent parser (`json_parser.c/h`) with typed tree (`JSON_OBJECT`, `JSON_ARRAY`, `JSON_STRING`, `JSON_NUMBER`, `JSON_BOOL`, `JSON_NULL`), correct UTF-16 surrogate pair handling, and `json_value_as_string` that returns `false` on truncation.
 - **Task execution**: git is the only program the agent starts. It gets an explicit environment, never the agent's own, inherits no descriptors and only runs before the first build command. `forge-launcher` runs build commands and apps.
+- **Control plane connection**: a thread sends a heartbeat every 5 seconds with the task in progress, which renews its lease. The result of a task is sent until the control plane accepts it. Requests use HTTP/1.0 with a total deadline, and a response only counts if its length is right. Task contents never go to the log.
 - **Timeouts**: `FORGE_BUILD_TIMEOUT` limits a whole build and is enforced by the launcher, which kills the cgroup. `FORGE_GIT_TIMEOUT` limits each git command, including its helpers.
 - **Health checks**: plain TCP connect + raw HTTP/1.1 GET to `127.0.0.1:{port}{path}`, counted only while the launcher reports the app itself as running.
 - **Logs**: `app_log_thread` polls the launcher, which buffers 64 KiB per deployment. Apps never wait: the oldest output is dropped. Builds do wait, so their output is complete.
@@ -362,11 +363,11 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_DB_PATH` | — | `data/forge.db` | SQLite database path |
 | `FORGE_WORK_DIR` | — | `data/work` | Control-plane temporary clone/work directory |
 | `FORGE_CADDY_ADMIN_URL` | — | — | Caddy Admin API URL (e.g. `http://127.0.0.1:2019`) |
-| `FORGE_ONLINE_WINDOW` | — | `15s` | Agent heartbeat freshness window |
+| `FORGE_ONLINE_WINDOW` | — | `15s` | How long an agent counts as online after a heartbeat; at least `10s`, because agents send one every 5 s |
 | `FORGE_SCHEDULER_TICK` | — | `2s` | Scheduler polling interval |
-| `FORGE_TASK_POLL_TIMEOUT` | — | `25s` | Agent long-poll timeout |
-| `FORGE_DEPLOYMENT_LEASE_TIMEOUT` | — | `15m` | Timeout for stale deployment work reconciliation |
-| `FORGE_TASK_LEASE_TIMEOUT` | — | `15m` | Timeout for stale in-progress task reconciliation |
+| `FORGE_TASK_POLL_TIMEOUT` | — | `25s` | How long a request for work waits; at most `50s` |
+| `FORGE_DEPLOYMENT_LEASE_TIMEOUT` | — | `15m` | Time without a sign of life after which a deployment fails; heartbeats renew it while an agent works on it |
+| `FORGE_TASK_LEASE_TIMEOUT` | — | `15m` | The same for a single task |
 | `FORGE_APP_PORT_START` | — | `20000` | Start of app port range |
 | `FORGE_APP_PORT_END` | — | `39999` | End of app port range |
 | `FORGE_ALLOW_LOCAL_REPOS` | — | `false` | Test-only local repository clone support |
@@ -403,6 +404,8 @@ To revoke a worker, remove its entry and restart the control plane. Its routes a
 App secrets stay encrypted in the database. The control plane decrypts them when a worker claims the task that starts the app; tasks store only the names.
 
 ### Apps and repositories
+
+`forge.yaml` is limited to 32 build commands of 4096 bytes each, 64 `env` names, health intervals and timeouts between 10 ms and 1 minute, and 10 minutes of health checks in total. A secret can have 32 KiB, and all secrets of an app 64 KiB together.
 
 An app name becomes its subdomain, so it must be a DNS label: lowercase letters, digits and hyphens, 63 at most. It belongs to the first repository that deploys it or for which a secret is stored; other repositories get `409`. To store secrets before the first deployment, name the repository:
 
