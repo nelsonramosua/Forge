@@ -1,8 +1,10 @@
-//! Bounded buffer for app output. The launcher always drains the pipe, so a slow or missing reader never blocks an app.
+//! Bounded buffer for output. The launcher always drains the pipe of an app, so a slow or missing reader never blocks it. Builds wait instead, so their output is complete.
 
 use std::collections::VecDeque;
 
 const CAPACITY: usize = 64 * 1024;
+/// Most bytes read from a pipe at once.
+pub const READ: usize = 16 * 1024;
 /// Largest chunk returned at once; JSON escaping can grow it sixfold and it still fits one message.
 const CHUNK: usize = 16 * 1024;
 
@@ -19,6 +21,11 @@ impl Ring {
         let excess = self.data.len().saturating_sub(CAPACITY);
         self.data.drain(..excess);
         self.dropped += excess as u64;
+    }
+
+    /// Reports whether another read could push out older output.
+    pub fn is_full(&self) -> bool {
+        self.data.len() + READ > CAPACITY
     }
 
     pub fn is_empty(&self) -> bool {

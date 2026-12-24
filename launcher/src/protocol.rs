@@ -9,6 +9,8 @@ pub const MAX_REQUEST: usize = 128 * 1024;
 pub const UID_BASE: u32 = 1_000_000_000;
 const MAX_DEPLOYMENT: u32 = 999_999_999;
 const MAX_ENV: usize = 128;
+/// Longest build timeout, in seconds.
+const MAX_TIMEOUT: u32 = 24 * 60 * 60;
 
 /// Identifies one deployment of one app.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -18,19 +20,34 @@ pub struct Target {
     pub deployment: u32,
 }
 
-/// Everything needed to start an app.
+/// What a build command and an app have in common.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct RunSpec {
+pub struct Work {
     pub target: Target,
     pub commit: String,
     pub command: String,
-    pub env: BTreeMap<String, String>,
-    pub port: u16,
     pub memory_bytes: u64,
     pub cpu: f64,
     pub task_id: i64,
     pub request_id: String,
+}
+
+/// Everything needed to run one build command.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BuildSpec {
+    pub work: Work,
+    pub timeout_seconds: u32,
+}
+
+/// Everything needed to start an app.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunSpec {
+    pub work: Work,
+    pub env: BTreeMap<String, String>,
+    pub port: u16,
 }
 
 #[derive(Debug, Deserialize)]
@@ -38,15 +55,17 @@ pub struct RunSpec {
 pub enum Request {
     /// Removes whatever is left of a deployment and creates an empty tree for the agent to clone into.
     Prepare { target: Target },
-    /// Gives a built tree to the app's UID and records its commit.
+    /// Gives the checked out tree to the app's UID and records its commit. Git never runs on it again.
     Handoff { target: Target, commit: String },
+    /// Starts one build command in a tree that was handed over.
+    Build(Box<BuildSpec>),
     /// Starts an app from a tree that was handed over.
     Run(Box<RunSpec>),
-    /// Reports whether an app is running.
+    /// Reports whether an app or build command is running, or how it ended.
     Status { target: Target },
     /// Returns the next chunk of buffered app output.
     Logs {},
-    /// Kills an app and removes its tree.
+    /// Kills an app or build and removes its tree.
     Stop { target: Target },
 }
 
@@ -82,21 +101,12 @@ fn valid_env_key(key: &str) -> bool {
     !bytes.is_empty() && bytes.len() <= 128 && !bytes[0].is_ascii_digit() && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
-impl RunSpec {
+impl Work {
     fn validate(&self) -> Result<(), String> {
         self.target.validate()?;
         validate_commit(&self.commit)?;
         if self.command.is_empty() || self.command.contains('\0') {
             return Err("invalid command".into());
-        }
-        if self.env.len() > MAX_ENV {
-            return Err("too many environment variables".into());
-        }
-        if self.env.iter().any(|(key, value)| !valid_env_key(key) || value.contains('\0')) {
-            return Err("invalid environment variable".into());
-        }
-        if self.port < 1024 {
-            return Err("invalid port".into());
         }
         if self.memory_bytes < 1 << 20 {
             return Err("memory limit is missing or too small".into());
@@ -106,6 +116,32 @@ impl RunSpec {
         }
         if self.request_id.len() > 256 {
             return Err("request id is too long".into());
+        }
+        Ok(())
+    }
+}
+
+impl BuildSpec {
+    fn validate(&self) -> Result<(), String> {
+        self.work.validate()?;
+        if self.timeout_seconds == 0 || self.timeout_seconds > MAX_TIMEOUT {
+            return Err("build timeout is missing or out of range".into());
+        }
+        Ok(())
+    }
+}
+
+impl RunSpec {
+    fn validate(&self) -> Result<(), String> {
+        self.work.validate()?;
+        if self.env.len() > MAX_ENV {
+            return Err("too many environment variables".into());
+        }
+        if self.env.iter().any(|(key, value)| !valid_env_key(key) || value.contains('\0')) {
+            return Err("invalid environment variable".into());
+        }
+        if self.port < 1024 {
+            return Err("invalid port".into());
         }
         Ok(())
     }
@@ -122,6 +158,7 @@ impl Request {
                 target.validate()?;
                 validate_commit(commit)?;
             }
+            Request::Build(spec) => spec.validate()?,
             Request::Run(spec) => spec.validate()?,
             Request::Logs {} => {}
         }
@@ -137,7 +174,7 @@ mod tests {
 
     fn run(extra: &str, app: &str, deployment: &str) -> String {
         format!(
-            r#"{{"run":{{"target":{{"app":"{app}","deployment":{deployment}}},"commit":"{SHA}","command":"true","env":{{"KEY":"v"}},"port":20000,"memory_bytes":67108864,"cpu":0.5,"task_id":1,"request_id":"r"{extra}}}}}"#
+            r#"{{"run":{{"work":{{"target":{{"app":"{app}","deployment":{deployment}}},"commit":"{SHA}","command":"true","memory_bytes":67108864,"cpu":0.5,"task_id":1,"request_id":"r"{extra}}},"env":{{"KEY":"v"}},"port":20000}}}}"#
         )
     }
 
@@ -146,7 +183,17 @@ mod tests {
         let Ok(Request::Run(spec)) = Request::parse(run("", "shop", "7").as_bytes()) else {
             panic!("rejected")
         };
-        assert_eq!(spec.target.uid(), UID_BASE + 7);
+        assert_eq!(spec.work.target.uid(), UID_BASE + 7);
+    }
+
+    #[test]
+    fn a_build_needs_a_timeout_and_takes_no_environment() {
+        let build = run("", "shop", "7").replace("\"run\"", "\"build\"");
+        let with = |tail: &str| build.replace("\"env\":{\"KEY\":\"v\"},\"port\":20000", tail);
+        assert!(matches!(Request::parse(with("\"timeout_seconds\":60").as_bytes()), Ok(Request::Build(_))));
+        assert!(Request::parse(with("\"timeout_seconds\":0").as_bytes()).is_err());
+        assert!(Request::parse(with("\"timeout_seconds\":60,\"env\":{}").as_bytes()).is_err());
+        assert!(Request::parse(build.as_bytes()).is_err());
     }
 
     #[test]

@@ -16,12 +16,12 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Directories inside a deployment that the build may write to.
-const WRITABLE: [&str; 2] = ["src", "home"];
-/// Deepest directory nesting accepted from a build, which also bounds recursion and open descriptors.
+/// Directories inside a deployment that the build may write to. `tmp` is the `/tmp` of builds.
+const WRITABLE: [&str; 3] = ["src", "home", "tmp"];
+/// Deepest directory nesting accepted from a repository, which also bounds recursion and open descriptors.
 const MAX_DEPTH: usize = 200;
 
-/// Most entries accepted from a build.
+/// Most entries accepted from a repository.
 const MAX_ENTRIES: usize = 2_000_000;
 /// Longest time spent on removing one tree. Only a process that keeps adding files can use it up.
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -77,7 +77,7 @@ impl Trees {
         create().map_err(|e| format!("cannot create {}: {e}", path.display()))
     }
 
-    /// Gives a built tree to the app's UID and then records the commit, so a recorded commit implies a finished handoff.
+    /// Gives a checked out tree to the app's UID and then records the commit, so a recorded commit implies a finished handoff.
     pub fn handoff(&self, target: &Target, commit: &str) -> Result<(), String> {
         let path = self.path(target);
         let revision = path.join("revision");
@@ -108,7 +108,7 @@ impl Trees {
             .custom_flags(libc::O_NOFOLLOW)
             .open(self.path(target).join("revision"))
             .and_then(|file| file.take(128).read_to_string(&mut recorded))
-            .map_err(|_| "no recorded commit for this deployment; it was not built here".to_string())?;
+            .map_err(|_| "no recorded commit for this deployment; it was not checked out here".to_string())?;
         if recorded != commit {
             return Err("recorded commit does not match the requested commit".into());
         }
@@ -225,7 +225,7 @@ fn open_dir(path: &Path) -> Result<(Dir, u64), String> {
     Ok((dir, device))
 }
 
-/// Refuses hard links to files outside these directories. They are checked together because package managers link from a cache in the home directory into the project.
+/// Refuses hard links to files outside these directories. They are checked together, because links between them are harmless.
 fn check_trees(paths: &[PathBuf]) -> Result<(), String> {
     let mut links: Links = HashMap::new();
     let mut entries = 0;
@@ -254,7 +254,7 @@ fn chown_tree(path: &Path, id: u32) -> Result<(), String> {
     walk(&mut dir, device, 0, &mut |parent, name, _| {
         fchownat(parent.as_fd(), name, Some(uid), Some(gid), AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|e| format!("cannot change owner of {name:?}: {e}"))
     })?;
-    // The build may have opened the directory up. Only its owner may restrict it again without CAP_FOWNER, so root owns it for a moment.
+    // Only its owner may restrict it without CAP_FOWNER, so root owns it for a moment.
     fchown(dir.as_fd(), Some(Uid::from_raw(0)), Some(Gid::from_raw(0))).map_err(|e| format!("cannot take over tree: {e}"))?;
     fchmod(dir.as_fd(), Mode::S_IRWXU).map_err(|e| format!("cannot restrict tree: {e}"))?;
     fchown(dir.as_fd(), Some(uid), Some(gid)).map_err(|e| format!("cannot change owner of tree: {e}"))

@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const CPU_PERIOD_US: u64 = 100_000;
-const MAX_PIDS: u32 = 512;
 
 /// The delegated subtree that holds one cgroup per app.
 pub struct Cgroups {
@@ -45,7 +44,7 @@ impl Cgroups {
     }
 
     /// Creates the cgroup of one app with every limit applied.
-    pub fn create(&self, deployment: u32, memory_bytes: u64, cpu: f64) -> Result<AppCgroup, String> {
+    pub fn create(&self, deployment: u32, memory_bytes: u64, cpu: f64, pids: u32) -> Result<AppCgroup, String> {
         let path = self.base.join(format!("app-{deployment}"));
         fs::create_dir(&path).map_err(|e| format!("cannot create cgroup: {e}"))?;
         let cgroup = AppCgroup { path };
@@ -54,7 +53,7 @@ impl Cgroups {
             ("memory.max", memory_bytes.to_string()),
             ("memory.oom.group", "1".into()),
             ("cpu.max", format!("{} {CPU_PERIOD_US}", quota.max(1000))),
-            ("pids.max", MAX_PIDS.to_string()),
+            ("pids.max", pids.to_string()),
         ];
         let mut result = limits.iter().try_for_each(|(file, value)| write(&cgroup.path.join(file), value));
         // The file only exists on kernels with swap accounting; without swap there is nothing to limit.
@@ -82,8 +81,11 @@ impl AppCgroup {
         events.lines().any(|line| line.strip_prefix("oom_kill ").is_some_and(|count| count != "0"))
     }
 
-    /// Kills every process, waits until none is left and removes the cgroup.
+    /// Kills every process, waits until none is left and removes the cgroup. Repeating it is harmless.
     pub fn kill(&self) -> Result<(), String> {
+        if !self.path.exists() {
+            return Ok(());
+        }
         write(&self.path.join("cgroup.kill"), "1")?;
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {

@@ -45,7 +45,7 @@ fn peer_pidfd(client: &OwnedFd) -> std::io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// Accepts only the agent. A matching UID is not enough: builds run under the same UID, but in a user namespace of their own.
+/// Accepts only the agent. A process with the same UID in a user namespace of its own is not the agent.
 fn authorize(client: &OwnedFd, agent: Uid) -> Result<(), String> {
     let peer = getsockopt(client, sockopt::PeerCredentials).map_err(|e| format!("cannot identify the client: {e}"))?;
     if peer.uid() != agent.as_raw() {

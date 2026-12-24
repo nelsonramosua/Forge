@@ -1,4 +1,4 @@
-//! Process creation: every app starts as a new PID 1 with its own UID, namespaces and cgroup, no capabilities and a clean environment.
+//! Process creation: every app and build command starts as a new PID 1 with its own UID, namespaces and cgroup, no capabilities and a clean environment.
 
 use nix::fcntl::{fcntl, FcntlArg, OFlag};
 use nix::mount::{mount, MsFlags};
@@ -23,6 +23,8 @@ pub struct Launch {
     pub tree: PathBuf,
     /// Directory of the launcher socket, hidden from the app.
     pub runtime_dir: PathBuf,
+    /// Directory to use as /tmp. Without one, /tmp is empty and counts towards the memory limit.
+    pub tmp: Option<PathBuf>,
     pub uid: u32,
     pub command: String,
     pub env: Vec<(String, String)>,
@@ -195,7 +197,12 @@ fn filesystem(launch: &Launch) -> Result<(), String> {
     mount(NONE, &launch.tree, NONE, MsFlags::MS_BIND | MsFlags::MS_REMOUNT | flags, NONE).map_err(|e| format!("cannot restrict the app tree: {e}"))?;
     mount(NONE, root, NONE, MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY | flags, Some("mode=0755,size=64k")).map_err(|e| format!("cannot protect the app root: {e}"))?;
 
-    mount_tmpfs("/tmp", "mode=1777")?;
+    if let Some(tmp) = &launch.tmp {
+        mount(Some(tmp), "/tmp", NONE, MsFlags::MS_BIND, NONE).map_err(|e| format!("cannot mount /tmp: {e}"))?;
+        mount(NONE, "/tmp", NONE, MsFlags::MS_BIND | MsFlags::MS_REMOUNT | flags, NONE).map_err(|e| format!("cannot restrict /tmp: {e}"))?;
+    } else {
+        mount_tmpfs("/tmp", "mode=1777")?;
+    }
     mount_tmpfs("/dev/shm", "mode=1777")?;
     // The inherited mount shows the host's queues, although the app has an IPC namespace of its own.
     if fs::exists("/dev/mqueue").unwrap_or(false) {

@@ -1,4 +1,4 @@
-//! `forge-launcher` starts Forge apps on behalf of the unprivileged agent. It is single-threaded, has no network access and fails closed: if any isolation step is unavailable, nothing is started. See `docs/adr/forge-launcher.md`.
+//! `forge-launcher` starts Forge apps and builds on behalf of the unprivileged agent. It is single-threaded, has no network access and fails closed: if any isolation step is unavailable, nothing is started. See `docs/adr/forge-launcher.md`.
 
 /// Logs one line. Unlike `eprintln!` it does not panic when stderr is gone, which would take every app down.
 macro_rules! log {
@@ -86,7 +86,16 @@ fn run() -> Result<(), String> {
     notify_ready();
     log!("ready");
 
-    while !wait(&mut apps, Some((&listener, &signals)), PollTimeout::NONE, agent.uid)? {}
+    loop {
+        // Rounded up, so that a build has really expired when the wait ends.
+        let timeout = apps
+            .next_timeout()
+            .map_or(PollTimeout::NONE, |left| PollTimeout::try_from(left.as_millis() + 1).unwrap_or(PollTimeout::MAX));
+        if wait(&mut apps, Some((&listener, &signals)), timeout, agent.uid)? {
+            break;
+        }
+        apps.expire();
+    }
 
     // systemd sent SIGTERM to the whole cgroup, so the apps are already shutting down.
     let deadline = Instant::now() + SHUTDOWN_GRACE;
