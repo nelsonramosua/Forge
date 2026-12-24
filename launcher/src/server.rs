@@ -81,22 +81,27 @@ pub fn serve(listener: &OwnedFd, agent: Uid, apps: &mut Apps) {
     // SAFETY: accept4 returned a new descriptor that nothing else owns.
     let client = unsafe { OwnedFd::from_raw_fd(client) };
     if let Err(error) = authorize(&client, agent) {
-        eprintln!("forge-launcher: refused a connection: {error}");
+        log!("refused a connection: {error}");
         return;
     }
     let timeout = TimeVal::seconds(2);
     if setsockopt(&client, sockopt::ReceiveTimeout, &timeout).is_err() || setsockopt(&client, sockopt::SendTimeout, &timeout).is_err() {
         return;
     }
-    let mut response = match receive(&client).and_then(|raw| Request::parse(&raw)).and_then(|request| apps.handle(request)) {
-        Ok(value) => value,
-        Err(error) => {
-            eprintln!("forge-launcher: request failed: {error}");
-            json!({ "error": error })
-        }
-    };
+    match receive(&client).and_then(|raw| Request::parse(&raw)) {
+        Ok(request) => apps.handle(request, client),
+        Err(error) => respond(&client, Err(error)),
+    }
+}
+
+/// Sends the only response of a connection.
+pub fn respond(client: &OwnedFd, result: Result<Value, String>) {
+    let mut response = result.unwrap_or_else(|error| {
+        log!("request failed: {error}");
+        json!({ "error": error })
+    });
     response["ok"] = Value::Bool(response.get("error").is_none());
     if let Err(error) = send(client.as_raw_fd(), response.to_string().as_bytes(), MsgFlags::MSG_NOSIGNAL) {
-        eprintln!("forge-launcher: cannot send response: {error}");
+        log!("cannot send response: {error}");
     }
 }

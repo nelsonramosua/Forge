@@ -1,7 +1,16 @@
 //! `forge-launcher` starts Forge apps on behalf of the unprivileged agent. It is single-threaded, has no network access and fails closed: if any isolation step is unavailable, nothing is started. See `docs/adr/forge-launcher.md`.
 
+/// Logs one line. Unlike `eprintln!` it does not panic when stderr is gone, which would take every app down.
+macro_rules! log {
+    ($($message:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "forge-launcher: {}", format_args!($($message)*));
+    }};
+}
+
 mod apps;
 mod cgroup;
+mod jobs;
 mod logs;
 mod protocol;
 mod sandbox;
@@ -37,7 +46,7 @@ fn notify_ready() {
     // Abstract socket names are not needed: systemd passes a path for system services.
     if let Some(path) = std::env::var_os("NOTIFY_SOCKET") {
         if let Err(error) = UnixDatagram::unbound().and_then(|socket| socket.send_to(b"READY=1", path)) {
-            eprintln!("forge-launcher: cannot notify systemd: {error}");
+            log!("cannot notify systemd: {error}");
         }
     }
 }
@@ -50,6 +59,8 @@ fn run() -> Result<(), String> {
     if !geteuid().is_root() {
         return Err("must run as root".into());
     }
+    // The memory holds app secrets, which must not end up in a core dump.
+    nix::sys::prctl::set_dumpable(false).map_err(|e| format!("cannot disable core dumps: {e}"))?;
     let user = std::env::var("FORGE_AGENT_USER").unwrap_or_else(|_| "forge".into());
     let agent = User::from_name(&user).ok().flatten().ok_or_else(|| format!("agent user {user} does not exist"))?;
     if agent.uid.is_root() {
@@ -73,7 +84,7 @@ fn run() -> Result<(), String> {
     let listener = server::bind_socket(&socket, agent.gid)?;
     let mut apps = Apps::new(trees, cgroups, runtime_dir, (agent.uid, agent.gid));
     notify_ready();
-    eprintln!("forge-launcher: ready");
+    log!("ready");
 
     while !wait(&mut apps, Some((&listener, &signals)), PollTimeout::NONE, agent.uid)? {}
 
@@ -120,7 +131,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("forge-launcher: {error}");
+            log!("{error}");
             ExitCode::FAILURE
         }
     }

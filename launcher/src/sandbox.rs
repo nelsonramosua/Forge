@@ -12,6 +12,9 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
 
+/// Written when every setup step has succeeded. A setup that ends without it has failed, whatever the reason.
+const READY: &str = "ready";
+
 /// What to start and where.
 pub struct Launch {
     /// Directory holding every deployment; hidden from the app except for its own entry.
@@ -76,35 +79,47 @@ pub fn spawn(launch: &Launch, cgroup: &File) -> Result<Child, String> {
 
     let mut message = String::new();
     let read = File::from(error_read).take(1024).read_to_string(&mut message);
-    if read.is_err() || !message.is_empty() {
+    // Closing without more text means that the shell was executed; a failure after READY adds its reason.
+    if read.is_err() || message != READY {
         let _ = nix::sys::signal::kill(pid, Signal::SIGKILL);
         let _ = waitpid(pid, None);
         return Err(format!(
             "cannot isolate the app: {}",
-            if message.is_empty() { "setup status is unreadable" } else { &message }
+            match message.strip_prefix(READY).unwrap_or(&message) {
+                "" => "setup ended unexpectedly",
+                reason => reason,
+            }
         ));
     }
     fcntl(&output_read, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(|e| format!("cannot configure output pipe: {e}"))?;
     Ok(Child { pid, pidfd, output: output_read })
 }
 
-fn exit(code: i32) -> ! {
+pub fn exit(code: i32) -> ! {
     // SAFETY: _exit takes no pointers and never returns; it skips the launcher's exit handlers on purpose.
     unsafe { libc::_exit(code) }
 }
 
-fn report(error_fd: RawFd, message: &str) -> ! {
+fn send(status: RawFd, message: &str) {
     // SAFETY: the pointer and length describe a live string, and write does not keep the pointer.
-    unsafe { libc::write(error_fd, message.as_ptr().cast(), message.len().min(1024)) };
+    unsafe { libc::write(status, message.as_ptr().cast(), message.len().min(1000)) };
+}
+
+fn report(status: RawFd, message: &str) -> ! {
+    send(status, message);
     exit(127)
 }
 
 /// Runs in the new process as PID 1 of the app's namespace and never returns.
 fn child(launch: &Launch, prepared: &Prepared, output: RawFd, error: RawFd) -> ! {
     // The status pipe is moved to descriptor 3, so everything above it can be closed.
-    if let Err(message) = redirect(output, error).and_then(|()| filesystem(launch)).and_then(|()| drop_privileges(launch.uid)) {
+    if let Err(message) = redirect(output, error) {
+        report(error, &message);
+    }
+    if let Err(message) = filesystem(launch).and_then(|()| drop_privileges(launch.uid)) {
         report(3, &message);
     }
+    send(3, READY);
     // SAFETY: the process is single-threaded, so the forked child may keep running arbitrary code.
     match unsafe { fork() } {
         Ok(ForkResult::Child) => {
@@ -161,7 +176,7 @@ fn mount_tmpfs(target: &str, options: &str) -> Result<(), String> {
     mount(Some("tmpfs"), target, Some("tmpfs"), MsFlags::MS_NOSUID | MsFlags::MS_NODEV, Some(options)).map_err(|e| format!("cannot mount tmpfs on {target}: {e}"))
 }
 
-/// Gives the app a private /proc, /tmp and /dev/shm and hides every other deployment.
+/// Gives the app a private /proc, /tmp, /dev/shm and /dev/mqueue and hides every other deployment.
 fn filesystem(launch: &Launch) -> Result<(), String> {
     const NONE: Option<&str> = None;
     mount(NONE, "/", NONE, MsFlags::MS_REC | MsFlags::MS_PRIVATE, NONE).map_err(|e| format!("cannot make mounts private: {e}"))?;
@@ -182,6 +197,10 @@ fn filesystem(launch: &Launch) -> Result<(), String> {
 
     mount_tmpfs("/tmp", "mode=1777")?;
     mount_tmpfs("/dev/shm", "mode=1777")?;
+    // The inherited mount shows the host's queues, although the app has an IPC namespace of its own.
+    if fs::exists("/dev/mqueue").unwrap_or(false) {
+        mount(Some("mqueue"), "/dev/mqueue", Some("mqueue"), flags | MsFlags::MS_NOEXEC, NONE).map_err(|e| format!("cannot mount message queues: {e}"))?;
+    }
     if fs::exists(&launch.runtime_dir).unwrap_or(false) {
         mount_tmpfs(launch.runtime_dir.to_str().ok_or("runtime directory is not valid UTF-8")?, "mode=0000,size=4k")?;
     }
@@ -207,6 +226,13 @@ fn drop_privileges(id: u32) -> Result<(), String> {
     setgroups(&[]).map_err(|e| format!("cannot clear groups: {e}"))?;
     setresgid(gid, gid, gid).map_err(|e| format!("cannot switch group: {e}"))?;
     setresuid(uid, uid, uid).map_err(|e| format!("cannot switch user: {e}"))?;
+    // Otherwise every app would share the session keyring of the launcher.
+    // SAFETY: a null name asks for a new anonymous keyring, and no other pointer is passed.
+    let keyring = unsafe { libc::syscall(libc::SYS_keyctl, libc::KEYCTL_JOIN_SESSION_KEYRING as libc::c_ulong, std::ptr::null::<libc::c_char>()) };
+    // A kernel without keyrings has nothing to share.
+    if keyring < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS) {
+        return Err(format!("cannot create a session keyring: {}", std::io::Error::last_os_error()));
+    }
     check(prctl(libc::PR_SET_NO_NEW_PRIVS, 1), "cannot set no_new_privs")?;
     // Set after the UID change, which clears it. systemd also kills the whole unit cgroup when the launcher goes away.
     check(prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong), "cannot set parent death signal")?;

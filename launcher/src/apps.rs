@@ -1,9 +1,11 @@
 //! State of the running apps and the operations the agent may request.
 
 use crate::cgroup::{AppCgroup, Cgroups};
+use crate::jobs::Job;
 use crate::logs::Ring;
 use crate::protocol::{Request, RunSpec, Target};
 use crate::sandbox::{base_env, spawn, Launch};
+use crate::server::respond;
 use crate::tree::Trees;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{read, Gid, Pid, Uid};
@@ -34,6 +36,8 @@ pub struct Apps {
     runtime_dir: PathBuf,
     agent: (Uid, Gid),
     apps: BTreeMap<u32, App>,
+    /// Unfinished tree operations, at most one per deployment.
+    jobs: BTreeMap<u32, Job>,
     sequence: u64,
 }
 
@@ -41,6 +45,7 @@ pub struct Apps {
 pub enum Watch {
     Output(u32),
     Exit(u32),
+    Job(u32),
 }
 
 impl App {
@@ -74,7 +79,7 @@ impl App {
         self.exit_code = Some(code);
         self.oom_killed = self.cgroup.oom_killed();
         let cause = if self.oom_killed { " after exceeding its memory limit" } else { "" };
-        eprintln!("forge-launcher: {}/{} exited with status {code}{cause}", self.target.app, self.target.deployment);
+        log!("{}/{} exited with status {code}{cause}", self.target.app, self.target.deployment);
     }
 }
 
@@ -86,27 +91,55 @@ impl Apps {
             runtime_dir,
             agent,
             apps: BTreeMap::new(),
+            jobs: BTreeMap::new(),
             sequence: 0,
         }
     }
 
-    /// Executes a validated request.
-    pub fn handle(&mut self, request: Request) -> Result<Value, String> {
-        match request {
-            Request::Prepare { target } => {
-                self.stop(&target)?;
-                let path = self.trees.prepare(&target, self.agent.0, self.agent.1)?;
-                Ok(json!({ "path": path }))
-            }
-            Request::Handoff { target, commit } => self.trees.handoff(&target, &commit).map(|()| json!({})),
-            Request::Run(spec) => self.run(*spec),
+    /// Executes a validated request and answers the client, at once or when its tree operation has finished.
+    pub fn handle(&mut self, request: Request, client: OwnedFd) {
+        let result = match request {
             Request::Status { target } => Ok(self.status(&target)),
             Request::Logs {} => Ok(self.logs()),
-            Request::Stop { target } => {
-                self.stop(&target)?;
-                self.trees.remove(&target)?;
-                Ok(json!({}))
+            Request::Run(spec) => self.idle(&spec.target).and_then(|()| self.run(*spec)),
+            Request::Prepare { target } => match self.idle(&target).and_then(|()| self.stop(&target)) {
+                Ok(()) => {
+                    let (trees, agent, reply) = (self.trees.clone(), self.agent, json!({ "path": self.trees.path(&target) }));
+                    return self.start(target.deployment, client, reply, move || trees.prepare(&target, agent.0, agent.1));
+                }
+                Err(error) => Err(error),
+            },
+            Request::Handoff { target, commit } => match self.idle(&target) {
+                Ok(()) => {
+                    let trees = self.trees.clone();
+                    return self.start(target.deployment, client, json!({}), move || trees.handoff(&target, &commit));
+                }
+                Err(error) => Err(error),
+            },
+            Request::Stop { target } => match self.idle(&target).and_then(|()| self.stop(&target)) {
+                Ok(()) => {
+                    let trees = self.trees.clone();
+                    return self.start(target.deployment, client, json!({}), move || trees.remove(&target));
+                }
+                Err(error) => Err(error),
+            },
+        };
+        respond(&client, result);
+    }
+
+    fn idle(&self, target: &Target) -> Result<(), String> {
+        if self.jobs.contains_key(&target.deployment) {
+            return Err("another operation on this deployment is still running".into());
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, deployment: u32, client: OwnedFd, reply: Value, work: impl FnOnce() -> Result<(), String>) {
+        match Job::start(client, reply, work) {
+            Ok(job) => {
+                self.jobs.insert(deployment, job);
             }
+            Err((client, error)) => respond(&client, Err(error)),
         }
     }
 
@@ -140,7 +173,7 @@ impl Apps {
             }
         };
         let pid = child.pid.as_raw();
-        eprintln!("forge-launcher: started {}/{} as uid {} (pid {pid})", target.app, target.deployment, target.uid());
+        log!("started {}/{} as uid {} (pid {pid})", target.app, target.deployment, target.uid());
         let app = App {
             task_id: spec.task_id,
             request_id: spec.request_id,
@@ -205,6 +238,7 @@ impl Apps {
                 watches.push((Watch::Exit(*id), app.pidfd.as_fd()));
             }
         }
+        watches.extend(self.jobs.iter().map(|(id, job)| (Watch::Job(*id), job.result())));
         watches
     }
 
@@ -213,6 +247,7 @@ impl Apps {
         match watch {
             Watch::Output(id) => self.apps.get_mut(id).into_iter().for_each(App::drain),
             Watch::Exit(id) => self.apps.get_mut(id).into_iter().for_each(|app| app.reap(WaitPidFlag::WNOHANG)),
+            Watch::Job(id) => self.jobs.remove(id).into_iter().for_each(Job::finish),
         }
     }
 
@@ -225,7 +260,7 @@ impl Apps {
     pub fn kill_all(&mut self) {
         for app in self.apps.values().filter(|app| app.exit_code.is_none()) {
             if let Err(error) = app.cgroup.kill() {
-                eprintln!("forge-launcher: {}/{}: {error}", app.target.app, app.target.deployment);
+                log!("{}/{}: {error}", app.target.app, app.target.deployment);
             }
         }
     }

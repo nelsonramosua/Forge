@@ -2,9 +2,10 @@
 
 use crate::protocol::Target;
 use nix::dir::Dir;
-use nix::fcntl::{AtFlags, OFlag};
+use nix::errno::Errno;
+use nix::fcntl::{renameat, AtFlags, OFlag, AT_FDCWD};
 use nix::sys::stat::{fchmod, fstat, fstatat, FileStat, Mode, SFlag};
-use nix::unistd::{fchown, fchownat, Gid, Uid};
+use nix::unistd::{fchown, fchownat, unlinkat, Gid, Uid, UnlinkatFlags};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -13,13 +14,20 @@ use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Directories inside a deployment that the build may write to.
 const WRITABLE: [&str; 2] = ["src", "home"];
 /// Deepest directory nesting accepted from a build, which also bounds recursion and open descriptors.
 const MAX_DEPTH: usize = 200;
 
+/// Most entries accepted from a build.
+const MAX_ENTRIES: usize = 2_000_000;
+/// Longest time spent on removing one tree. Only a process that keeps adding files can use it up.
+const REMOVE_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Root of all deployment trees.
+#[derive(Clone)]
 pub struct Trees {
     root: PathBuf,
 }
@@ -48,7 +56,7 @@ impl Trees {
     }
 
     /// Replaces a deployment's directory with an empty one whose writable parts belong to `owner`.
-    pub fn prepare(&self, target: &Target, owner: Uid, group: Gid) -> Result<PathBuf, String> {
+    pub fn prepare(&self, target: &Target, owner: Uid, group: Gid) -> Result<(), String> {
         self.remove(target)?;
         let path = self.path(target);
         let create = || -> std::io::Result<()> {
@@ -66,8 +74,7 @@ impl Trees {
             }
             Ok(())
         };
-        create().map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-        Ok(path)
+        create().map_err(|e| format!("cannot create {}: {e}", path.display()))
     }
 
     /// Gives a built tree to the app's UID and then records the commit, so a recorded commit implies a finished handoff.
@@ -111,32 +118,92 @@ impl Trees {
     /// Deletes a deployment's tree. A missing tree is not an error.
     pub fn remove(&self, target: &Target) -> Result<(), String> {
         let path = self.path(target);
-        match fs::remove_dir_all(&path) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(format!("cannot remove {}: {e}", path.display())),
-            _ => {
+        match remove_tree(&path) {
+            Ok(()) | Err(Errno::ENOENT) => {
                 // Fails while other deployments of the app exist, which is fine.
                 let _ = fs::remove_dir(self.root.join(&target.app));
                 Ok(())
             }
+            Err(e) => Err(format!("cannot remove {}: {e}", path.display())),
         }
     }
 }
 
 const DIR_FLAGS: OFlag = OFlag::O_RDONLY.union(OFlag::O_DIRECTORY).union(OFlag::O_NOFOLLOW).union(OFlag::O_CLOEXEC);
 
+/// Lists a directory without `.` and `..`.
+fn list(dir: &mut Dir) -> nix::Result<Vec<Vec<u8>>> {
+    let names = dir.iter().map(|entry| entry.map(|entry| entry.file_name().to_bytes().to_vec()));
+    names.filter(|name| !matches!(name.as_deref(), Ok(b"." | b".."))).collect()
+}
+
+/// Deletes a directory whose contents are hostile. Instead of descending it moves every subdirectory up to the top, so neither depth nor path length matters and only two directories are open at a time.
+fn remove_tree(path: &Path) -> nix::Result<()> {
+    let deadline = Instant::now() + REMOVE_TIMEOUT;
+    let mut counter = 0u64;
+    loop {
+        let mut top = Dir::open(path, DIR_FLAGS, Mode::empty())?;
+        let names = list(&mut top)?;
+        if names.is_empty() {
+            return unlinkat(AT_FDCWD, path, UnlinkatFlags::RemoveDir);
+        }
+        if Instant::now() > deadline {
+            return Err(Errno::ETIMEDOUT);
+        }
+        for name in &names {
+            remove_entry(&top, OsStr::from_bytes(name), &mut counter)?;
+        }
+    }
+}
+
+/// Deletes one entry of `top`, moving the subdirectories of a directory into `top` for a later round.
+fn remove_entry(top: &Dir, name: &OsStr, counter: &mut u64) -> nix::Result<()> {
+    let mut dir = match Dir::openat(top.as_fd(), name, DIR_FLAGS, Mode::empty()) {
+        Ok(dir) => dir,
+        Err(Errno::ENOTDIR | Errno::ELOOP) => return ignore_missing(unlinkat(top.as_fd(), name, UnlinkatFlags::NoRemoveDir)),
+        Err(error) => return ignore_missing(Err(error)),
+    };
+    // In a sticky directory only the owner may delete, and the launcher deliberately lacks CAP_FOWNER.
+    fchown(dir.as_fd(), Some(Uid::from_raw(0)), Some(Gid::from_raw(0)))?;
+    for child in list(&mut dir)? {
+        let child = OsStr::from_bytes(&child);
+        let stat = match fstatat(dir.as_fd(), child, AtFlags::AT_SYMLINK_NOFOLLOW) {
+            Err(Errno::ENOENT) => continue,
+            stat => stat?,
+        };
+        if stat.st_mode & libc::S_IFMT != libc::S_IFDIR {
+            ignore_missing(unlinkat(dir.as_fd(), child, UnlinkatFlags::NoRemoveDir))?;
+            continue;
+        }
+        loop {
+            *counter += 1;
+            match renameat(dir.as_fd(), child, top.as_fd(), format!("removing-{counter}").as_str()) {
+                // The name is taken by an earlier, interrupted removal.
+                Err(Errno::ENOTEMPTY | Errno::EEXIST | Errno::ENOTDIR) => {}
+                result => break ignore_missing(result)?,
+            }
+        }
+    }
+    match unlinkat(top.as_fd(), name, UnlinkatFlags::RemoveDir) {
+        // Something was added meanwhile; the next round takes care of it.
+        Err(Errno::ENOTEMPTY) => Ok(()),
+        result => ignore_missing(result),
+    }
+}
+
+fn ignore_missing(result: nix::Result<()>) -> nix::Result<()> {
+    match result {
+        Err(Errno::ENOENT) => Ok(()),
+        result => result,
+    }
+}
+
 /// Visits every entry below `dir` by descriptor, without following symlinks or crossing mounts.
 fn walk(dir: &mut Dir, device: u64, depth: usize, visit: &mut dyn FnMut(&Dir, &OsStr, &FileStat) -> Result<(), String>) -> Result<(), String> {
     if depth > MAX_DEPTH {
         return Err("directories are nested too deeply".into());
     }
-    let mut names = Vec::new();
-    for entry in dir.iter() {
-        let entry = entry.map_err(|e| format!("cannot read directory: {e}"))?;
-        let name = entry.file_name().to_bytes();
-        if name != b"." && name != b".." {
-            names.push(name.to_vec());
-        }
-    }
+    let names = list(dir).map_err(|e| format!("cannot read directory: {e}"))?;
     for name in names {
         let name = OsStr::from_bytes(&name);
         let stat = fstatat(dir.as_fd(), name, AtFlags::AT_SYMLINK_NOFOLLOW).map_err(|e| format!("cannot inspect {name:?}: {e}"))?;
@@ -161,9 +228,14 @@ fn open_dir(path: &Path) -> Result<(Dir, u64), String> {
 /// Refuses hard links to files outside these directories. They are checked together because package managers link from a cache in the home directory into the project.
 fn check_trees(paths: &[PathBuf]) -> Result<(), String> {
     let mut links: Links = HashMap::new();
+    let mut entries = 0;
     for path in paths {
         let (mut dir, device) = open_dir(path)?;
         walk(&mut dir, device, 0, &mut |_, _, stat| {
+            entries += 1;
+            if entries > MAX_ENTRIES {
+                return Err(format!("more than {MAX_ENTRIES} files"));
+            }
             if stat.st_mode & libc::S_IFMT != libc::S_IFDIR && stat.st_nlink > 1 {
                 links.entry((stat.st_dev, stat.st_ino)).or_insert((stat.st_nlink, 0)).1 += 1;
             }
