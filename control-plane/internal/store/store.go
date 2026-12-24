@@ -170,6 +170,10 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if _, err := s.db.ExecContext(context.Background(), appsMigrationSQL); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
@@ -236,12 +240,21 @@ func (s *Store) GetAgent(ctx context.Context, id string) (Agent, bool, error) {
 	return agent, true, nil
 }
 
+// CreateDeployment stores a deployment without checking who owns the app name; requests from repositories go through CreateDeploymentForRepo.
 func (s *Store) CreateDeployment(ctx context.Context, d Deployment) (Deployment, error) {
+	return insertDeployment(ctx, s.db, d)
+}
+
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func insertDeployment(ctx context.Context, db execer, d Deployment) (Deployment, error) {
 	now := timestamp(time.Now())
 	if d.Status == "" {
 		d.Status = "pending"
 	}
-	result, err := s.db.ExecContext(ctx, `
+	result, err := db.ExecContext(ctx, `
 INSERT INTO deployments(app_name, repo_url, commit_sha, branch, status, config_json, assigned_agent_id, host, target_port, created_at, updated_at)
 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 `, d.AppName, d.RepoURL, d.CommitSHA, d.Branch, d.Status, d.ConfigJSON, d.AssignedAgentID, d.Host, d.TargetPort, now, now)
@@ -602,17 +615,26 @@ WHERE deployment_id IN (
 	return err
 }
 
+// SetSecret stores a secret of a claimed app. Without an owner, the first repository to use the name would receive it.
 func (s *Store) SetSecret(ctx context.Context, secret Secret) error {
 	now := timestamp(time.Now())
-	_, err := s.db.ExecContext(ctx, `
+	result, err := s.db.ExecContext(ctx, `
 INSERT INTO secrets(app_name, key, nonce, ciphertext, created_at, updated_at)
-VALUES(?, ?, ?, ?, ?, ?)
+SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM apps WHERE name=?)
 ON CONFLICT(app_name, key) DO UPDATE SET
   nonce=excluded.nonce,
   ciphertext=excluded.ciphertext,
   updated_at=excluded.updated_at;
-`, secret.AppName, secret.Key, secret.Nonce, secret.Ciphertext, now, now)
-	return err
+`, secret.AppName, secret.Key, secret.Nonce, secret.Ciphertext, now, now, secret.AppName)
+	if err != nil {
+		return err
+	}
+	if stored, err := result.RowsAffected(); err != nil {
+		return err
+	} else if stored == 0 {
+		return ErrAppUnclaimed
+	}
+	return nil
 }
 
 func (s *Store) GetSecret(ctx context.Context, appName string, key string) (Secret, bool, error) {

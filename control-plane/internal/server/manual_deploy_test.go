@@ -94,7 +94,7 @@ func TestManualDeploymentCanceledContextDoesNotCreateDeployment(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if _, err := srv.createDeploymentFromRepo(ctx, "https://github.com/example/app.git", "example/app", "main", "", manualDeployCloneTimeout); err == nil {
+	if _, err := srv.createDeploymentFromRepo(ctx, deploymentRequest{repoURL: "https://github.com/example/app.git", repoFullName: "example/app", branch: "main", timeout: manualDeployCloneTimeout}); err == nil {
 		t.Fatal("expected canceled context to fail")
 	}
 	deployments, err := st.ListDeployments(context.Background(), 10)

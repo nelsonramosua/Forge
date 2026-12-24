@@ -46,6 +46,9 @@ func setTestSecret(t *testing.T, srv *Server, st *store.Store, aad string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := st.ClaimApp(context.Background(), "app", "example/private"); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.SetSecret(context.Background(), store.Secret{AppName: "app", Key: "API_KEY", Nonce: nonce, Ciphertext: ciphertext}); err != nil {
 		t.Fatal(err)
 	}
@@ -185,6 +188,9 @@ func TestSchedulingUsesOnlyEnrolledAndPermittedAgents(t *testing.T) {
 			}
 		}
 		if err := st.UpdateAgentHeartbeat(ctx, "worker-2", 1, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.ClaimApp(ctx, app, "example/admin"); err != nil {
 			t.Fatal(err)
 		}
 		deployment := createDeploymentForStateTest(t, st, store.Deployment{AppName: app, RepoURL: "https://github.com/example/admin.git", CommitSHA: strings.Repeat("1", 40), Branch: "main", Status: "pending", ConfigJSON: testForgeConfigJSON(t, app), Host: app + ".nforge.space"})

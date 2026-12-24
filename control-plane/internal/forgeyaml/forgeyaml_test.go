@@ -1,6 +1,9 @@
 package forgeyaml
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestParseForgeYAML(t *testing.T) {
 	input := []byte(`name: myapp
@@ -94,5 +97,18 @@ health:
 `)
 	if _, err := Parse(input); err == nil {
 		t.Fatal("expected invalid health path to be rejected")
+	}
+}
+
+func TestValidName(t *testing.T) {
+	for _, name := range []string{"a", "my-app", "app2", strings.Repeat("a", 63)} {
+		if !ValidName(name) {
+			t.Errorf("%q was rejected", name)
+		}
+	}
+	for _, name := range []string{"", "-a", "a-", "My-App", "my_app", "a.b", "a b", "é", "../a", strings.Repeat("a", 64)} {
+		if ValidName(name) {
+			t.Errorf("%q was accepted", name)
+		}
 	}
 }

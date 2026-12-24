@@ -73,6 +73,9 @@ func validate(cfg Config) (Config, error) {
 	if cfg.Name == "" {
 		return Config{}, fmt.Errorf("name is required")
 	}
+	if !ValidName(cfg.Name) {
+		return Config{}, fmt.Errorf("name must have 1 to 63 lowercase letters, digits or hyphens, and start and end with a letter or digit")
+	}
 	if cfg.Runtime == "" {
 		return Config{}, fmt.Errorf("runtime is required")
 	}
@@ -127,6 +130,19 @@ func validate(cfg Config) (Config, error) {
 		cfg.Env[i] = key
 	}
 	return cfg, nil
+}
+
+// ValidName tells whether a name is a DNS label. The name is used as the app's subdomain without changes, so two names can never share a host.
+func ValidName(name string) bool {
+	if name == "" || len(name) > 63 || name[0] == '-' || name[len(name)-1] == '-' {
+		return false
+	}
+	for _, r := range name {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // ParseMemory accepts the small human-facing unit set used in forge.yaml and

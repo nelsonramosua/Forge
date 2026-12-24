@@ -323,9 +323,9 @@ func (s *Server) handleManualDeploymentCreate(w http.ResponseWriter, r *http.Req
 		return
 	}
 	repoURL := "https://github.com/" + repoFullName + ".git"
-	deployment, err := s.createDeploymentFromRepo(r.Context(), repoURL, repoFullName, branch, commit, manualDeployCloneTimeout)
+	deployment, err := s.createDeploymentFromRepo(r.Context(), deploymentRequest{repoURL: repoURL, repoFullName: repoFullName, branch: branch, commit: commit, timeout: manualDeployCloneTimeout})
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
+		writeDeploymentError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, toDeploymentView(deployment))
@@ -426,9 +426,9 @@ func (s *Server) handleDeploymentRollback(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "source deployment repo url is not supported"})
 		return
 	}
-	deployment, err := s.createDeploymentFromRepo(r.Context(), source.RepoURL, repoFullName, source.Branch, source.CommitSHA, manualDeployCloneTimeout)
+	deployment, err := s.createDeploymentFromRepo(r.Context(), deploymentRequest{repoURL: source.RepoURL, repoFullName: repoFullName, branch: source.Branch, commit: source.CommitSHA, timeout: manualDeployCloneTimeout})
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
+		writeDeploymentError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, toDeploymentView(deployment))
@@ -607,7 +607,7 @@ func (s *Server) handleRepoSubroutes(w http.ResponseWriter, r *http.Request) {
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/repos/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
-	if len(parts) != 2 && (len(parts) != 3 || parts[2] != "credential") {
+	if len(parts) != 2 && (len(parts) != 3 || (parts[2] != "credential" && parts[2] != "webhook-secret")) {
 		http.NotFound(w, r)
 		return
 	}
@@ -644,6 +644,15 @@ func (s *Server) handleRepoSubroutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+		return
+	}
+	if parts[2] == "webhook-secret" {
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]string{"repo": repoFullName, "secret": s.webhookSecret(repoFullName)})
 		return
 	}
 	switch r.Method {
@@ -773,7 +782,10 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if !verifyGitHubSignature(body, s.cfg.WebhookSecret, r.Header.Get("X-Hub-Signature-256")) {
+	// The repository named in the body only selects the secret. Nothing else is used before the signature matches.
+	var payload githubPushPayload
+	parseErr := json.Unmarshal(body, &payload)
+	if !verifyGitHubSignature(body, s.webhookSecret(payload.Repository.FullName), r.Header.Get("X-Hub-Signature-256")) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid github signature"})
 		return
 	}
@@ -787,9 +799,8 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var payload githubPushPayload
-	if err := json.Unmarshal(body, &payload); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	if parseErr != nil {
+		writeError(w, http.StatusBadRequest, parseErr)
 		return
 	}
 	if !validCommitSHA(payload.After) {
@@ -824,38 +835,24 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The manifest is cloned and validated here so bad YAML fails before any
-	// worker task, port allocation, or process launch exists.
-	appConfig, resolvedCommit, err := s.cloneAndParseForgeYAML(r.Context(), repoURL, repoFullName, branch, payload.After)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	subdomain := sanitizeHost(appConfig.Name)
-	if err := s.validateReservedSubdomain(subdomain, repoFullName, appConfig.Name); err != nil {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
-		return
-	}
-	configJSON, err := json.Marshal(appConfig)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-
-	deployment, err := s.store.CreateDeployment(r.Context(), store.Deployment{
-		AppName:    appConfig.Name,
-		RepoURL:    repoURL,
-		CommitSHA:  resolvedCommit,
-		Branch:     branch,
-		Status:     "pending",
-		ConfigJSON: string(configJSON),
-		Host:       subdomain + "." + strings.TrimPrefix(s.cfg.BaseDomain, "."),
+	digest := sha256.Sum256(body)
+	deployment, err := s.createDeploymentFromRepo(r.Context(), deploymentRequest{
+		repoURL:      repoURL,
+		repoFullName: repoFullName,
+		branch:       branch,
+		commit:       payload.After,
+		tipOnly:      true,
+		delivery:     hex.EncodeToString(digest[:]),
+		timeout:      2 * time.Minute,
 	})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+	if errors.Is(err, errNotBranchTip) || errors.Is(err, store.ErrAlreadyDelivered) {
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "ignored", "reason": err.Error()})
 		return
 	}
-	s.hub.publish("deployment", deployment)
+	if err != nil {
+		writeDeploymentError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusAccepted, deployment)
 }
 
@@ -1238,11 +1235,15 @@ func (s *Server) handleAppSubroutes(w http.ResponseWriter, r *http.Request) {
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/apps/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	appName := parts[0]
+	if len(parts) == 1 && appName != "" {
+		s.handleAppRelease(w, r, appName)
+		return
+	}
 	if len(parts) < 2 || parts[1] != "secrets" {
 		http.NotFound(w, r)
 		return
 	}
-	appName := parts[0]
 	if len(parts) == 2 && r.Method == http.MethodGet {
 		keys, err := s.store.ListSecretKeys(r.Context(), appName)
 		if err != nil {
@@ -1270,6 +1271,9 @@ func (s *Server) handleAppSubroutes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if req.Repo != "" && !s.claimAppForSecret(w, r, appName, req.Repo) {
+		return
+	}
 	nonce, ciphertext, err := s.vault.Encrypt(req.Value, appName+":"+key)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -1280,7 +1284,10 @@ func (s *Server) handleAppSubroutes(w http.ResponseWriter, r *http.Request) {
 		Key:        key,
 		Nonce:      nonce,
 		Ciphertext: ciphertext,
-	}); err != nil {
+	}); errors.Is(err, store.ErrAppUnclaimed) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error() + "; send \"repo\": \"owner/name\" with the secret"})
+		return
+	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -1633,6 +1640,14 @@ func (s *Server) schedulePending(ctx context.Context) error {
 		var appConfig forgeyaml.Config
 		if err := json.Unmarshal([]byte(deployment.ConfigJSON), &appConfig); err != nil {
 			if failErr := s.markDeploymentFailed(ctx, deployment, "invalid deployment config", true); failErr != nil {
+				return failErr
+			}
+			continue
+		}
+		if owned, err := s.ownsAppName(ctx, deployment); err != nil {
+			return err
+		} else if !owned {
+			if failErr := s.markDeploymentFailed(ctx, deployment, store.ErrAppOwned.Error(), false); failErr != nil {
 				return failErr
 			}
 			continue
@@ -2108,27 +2123,43 @@ func chooseDeploymentPort(deploymentID int64, used map[int]bool, start int, end 
 	return 0, fmt.Errorf("no free app ports in range %d-%d", start, end)
 }
 
-func (s *Server) createDeploymentFromRepo(ctx context.Context, repoURL string, repoFullName string, branch string, commit string, timeout time.Duration) (store.Deployment, error) {
-	appConfig, resolvedCommit, err := s.cloneParseResolveForgeYAML(ctx, repoURL, repoFullName, branch, commit, timeout)
+var (
+	errNotBranchTip = errors.New("the commit is no longer the newest one on its branch")
+	errReservedName = errors.New("this app name is reserved for the Forge admin console")
+)
+
+// deploymentRequest says what to deploy. Webhooks set tipOnly and delivery, because their content comes from outside; an operator may choose any commit.
+type deploymentRequest struct {
+	repoURL      string
+	repoFullName string
+	branch       string
+	commit       string
+	tipOnly      bool
+	delivery     string
+	timeout      time.Duration
+}
+
+// createDeploymentFromRepo reads and validates the manifest first, so that a bad one fails before any task, port or process exists.
+func (s *Server) createDeploymentFromRepo(ctx context.Context, request deploymentRequest) (store.Deployment, error) {
+	appConfig, resolvedCommit, err := s.cloneAndParseForgeYAML(ctx, request)
 	if err != nil {
 		return store.Deployment{}, err
 	}
-	subdomain := sanitizeHost(appConfig.Name)
-	if err := s.validateReservedSubdomain(subdomain, repoFullName, appConfig.Name); err != nil {
+	if err := s.validateReservedName(appConfig.Name, request.repoFullName); err != nil {
 		return store.Deployment{}, err
 	}
 	configJSON, err := json.Marshal(appConfig)
 	if err != nil {
 		return store.Deployment{}, err
 	}
-	deployment, err := s.store.CreateDeployment(ctx, store.Deployment{
+	deployment, err := s.store.CreateDeploymentForRepo(ctx, request.repoFullName, request.delivery, store.Deployment{
 		AppName:    appConfig.Name,
-		RepoURL:    repoURL,
+		RepoURL:    request.repoURL,
 		CommitSHA:  resolvedCommit,
-		Branch:     branch,
+		Branch:     request.branch,
 		Status:     "pending",
 		ConfigJSON: string(configJSON),
-		Host:       subdomain + "." + strings.TrimPrefix(s.cfg.BaseDomain, "."),
+		Host:       appConfig.Name + "." + strings.TrimPrefix(s.cfg.BaseDomain, "."),
 	})
 	if err != nil {
 		return store.Deployment{}, err
@@ -2137,11 +2168,8 @@ func (s *Server) createDeploymentFromRepo(ctx context.Context, repoURL string, r
 	return deployment, nil
 }
 
-func (s *Server) cloneAndParseForgeYAML(ctx context.Context, repoURL string, repoFullName string, branch string, commit string) (forgeyaml.Config, string, error) {
-	return s.cloneParseResolveForgeYAML(ctx, repoURL, repoFullName, branch, commit, 2*time.Minute)
-}
-
-func (s *Server) cloneParseResolveForgeYAML(ctx context.Context, repoURL string, repoFullName string, branch string, commit string, timeout time.Duration) (forgeyaml.Config, string, error) {
+func (s *Server) cloneAndParseForgeYAML(ctx context.Context, request deploymentRequest) (forgeyaml.Config, string, error) {
+	repoURL, repoFullName, branch, commit, timeout := request.repoURL, request.repoFullName, request.branch, request.commit, request.timeout
 	target := filepath.Join(s.cfg.WorkDir, "repos", strconv.FormatInt(time.Now().UnixNano(), 10))
 	defer func() { _ = os.RemoveAll(target) }()
 	if err := os.MkdirAll(filepath.Dir(target), 0750); err != nil {
@@ -2182,7 +2210,7 @@ func (s *Server) cloneParseResolveForgeYAML(ctx context.Context, repoURL string,
 		}
 		return forgeyaml.Config{}, "", fmt.Errorf("git clone failed for %s; verify the registered credential", repoFullName)
 	}
-	if commit != "" {
+	if commit != "" && !request.tipOnly {
 		if !validCommitSHA(commit) {
 			return forgeyaml.Config{}, "", fmt.Errorf("invalid commit sha")
 		}
@@ -2218,7 +2246,10 @@ func (s *Server) cloneParseResolveForgeYAML(ctx context.Context, repoURL string,
 	if !validCommitSHA(resolvedCommit) {
 		return forgeyaml.Config{}, "", fmt.Errorf("resolved commit sha is invalid")
 	}
-	data, err := os.ReadFile(filepath.Join(target, "forge.yaml")) // #nosec G304 -- target is a freshly created clone directory under the configured work dir.
+	if request.tipOnly && !strings.EqualFold(resolvedCommit, commit) {
+		return forgeyaml.Config{}, "", errNotBranchTip
+	}
+	data, err := readManifest(filepath.Join(target, "forge.yaml"))
 	if err != nil {
 		return forgeyaml.Config{}, "", fmt.Errorf("read forge.yaml: %w", err)
 	}
@@ -2434,16 +2465,13 @@ func isAcceptableRepoToken(token string) bool {
 	return true
 }
 
-func (s *Server) validateReservedSubdomain(subdomain string, repoFullName string, appName string) error {
-	if subdomain != "admin" {
+// validateReservedName keeps the console's configured name, and "admin" in any case, for the console's repository.
+func (s *Server) validateReservedName(appName string, repoFullName string) error {
+	if appName != "admin" && appName != s.cfg.AdminAppName {
 		return nil
 	}
-	adminName := s.cfg.AdminAppName
-	if adminName == "" {
-		adminName = "admin"
-	}
-	if appName != adminName || s.cfg.AdminAppRepo == "" || !strings.EqualFold(repoFullName, s.cfg.AdminAppRepo) {
-		return fmt.Errorf("subdomain admin is reserved for the Forge admin console")
+	if appName != s.cfg.AdminAppName || s.cfg.AdminAppRepo == "" || !strings.EqualFold(repoFullName, s.cfg.AdminAppRepo) {
+		return errReservedName
 	}
 	return nil
 }
@@ -2786,6 +2814,8 @@ type taskCompleteRequest struct {
 }
 
 type secretPutRequest struct {
+	// Repo is needed only before the first deployment, to say which repository the app belongs to.
+	Repo  string `json:"repo"`
 	Value string `json:"value"`
 }
 

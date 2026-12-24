@@ -271,12 +271,24 @@ func TestAgentRepoCredentialLeaseIsScopedToClaimedTask(t *testing.T) {
 	}
 }
 
-func TestValidateReservedAdminSubdomain(t *testing.T) {
+func TestAdminNamesAreReserved(t *testing.T) {
 	srv, _, _ := newRepoCredentialTestServer(t)
-	if err := srv.validateReservedSubdomain("admin", "example/private", "admin"); err == nil {
-		t.Fatal("expected non-admin repo to be rejected for admin subdomain")
+	for _, configured := range []string{"admin", "console"} {
+		srv.cfg.AdminAppName = configured
+		for _, name := range []string{"admin", configured} {
+			if err := srv.validateReservedName(name, "example/private"); err == nil {
+				t.Errorf("console name %q: another repository may use %q", configured, name)
+			}
+		}
+		if err := srv.validateReservedName(configured, "Example/admin"); err != nil {
+			t.Errorf("the console cannot use %q: %v", configured, err)
+		}
 	}
-	if err := srv.validateReservedSubdomain("admin", "example/admin", "admin"); err != nil {
-		t.Fatalf("expected configured admin app to be allowed: %v", err)
+	if err := srv.validateReservedName("admin", "example/admin"); err == nil {
+		t.Error("\"admin\" is free although the console is called \"console\"")
+	}
+	srv.cfg.AdminAppRepo = ""
+	if err := srv.validateReservedName("app", "example/private"); err != nil {
+		t.Errorf("an ordinary name is rejected: %v", err)
 	}
 }
