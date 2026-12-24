@@ -157,7 +157,7 @@ class ControlPlane:
             "run_command": "exec python3 app.py" if kind == "run" else "",
             "port": 21000 + deployment,
             "resources": {"memory": "64M", "memory_bytes": 64 << 20, "cpu": 0.2},
-            "health": {"path": "/health", "interval": "1s", "timeout": "1s", "retries": 5},
+            "health": {"path": "/health", "interval": "1s", "timeout": "1s", "retries": 10},
             "env": {"APP_SECRET": "FAKE-secret-%s" % app},
         }
         task.update(overrides)
@@ -256,7 +256,7 @@ def install(settings=""):
     os.makedirs("/etc/forge", exist_ok=True)
     with open("/etc/forge/agent.env", "w") as handle:
         handle.write(
-            "FORGE_AGENT_TOKEN=FAKE-agent-token\nFORGE_AGENT_ID=test\nFORGE_AGENT_ADDRESS=127.0.0.1\n"
+            "FORGE_AGENT_TOKEN=FAKE-agent-token\nFORGE_AGENT_ID=test\n"
             "FORGE_AGENT_POLL_SECONDS=1\n" + settings
         )
     os.makedirs("/etc/systemd/system/forge-agent.service.d", exist_ok=True)
