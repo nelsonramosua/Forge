@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"forge/control-plane/internal/store"
 )
@@ -105,24 +106,83 @@ func TestAppWaitsForTheWorkerWithItsData(t *testing.T) {
 	}
 }
 
-func TestOnlyAServingVersionTiesDataToAWorker(t *testing.T) {
+func TestVersionsThatStartTogetherShareOneWorker(t *testing.T) {
+	t.Parallel()
+	w := newWorker(t, "")
+	other := w.as("worker-2", "other-agent-token")
+	other.register()
+	w.data = true
+	w.srv.cfg.MaxTasksPerAgent = 1
+	first := w.push()
+	agent := w
+	if d, _, err := w.st.GetDeployment(t.Context(), first); err != nil || d.AssignedAgentID == "worker-2" {
+		agent = other
+	}
+	agent.do("build", first, "succeeded")
+	agent.do("run", first, "succeeded")
+	second := w.push()
+	agent.do("build", second, "succeeded")
+	agent.do("run", second, "failed")
+	agent.do("stop", second, "succeeded")
+	if _, err := w.st.FailDeployment(t.Context(), first, "running", "crashed", true); err != nil {
+		t.Fatal(err)
+	}
+	agent.do("stop", first, "succeeded")
+	// Both may be retried, and neither has data any more.
+	if code := w.forgetData(); code != http.StatusOK {
+		t.Fatalf("forget: %d", code)
+	}
+	w.later(5 * time.Minute)
+	data, found, err := w.st.AppData(t.Context(), "app")
+	if err != nil || !found || data.Used {
+		t.Fatalf("%+v %v %v", data, found, err)
+	}
+	statuses := map[string]int{}
+	for _, id := range []int64{first, second} {
+		d, _, err := w.st.GetDeployment(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.Status == "building" && d.AssignedAgentID != data.AgentID {
+			t.Fatalf("deployment %d is on %s, the data on %s", id, d.AssignedAgentID, data.AgentID)
+		}
+		statuses[d.Status]++
+	}
+	if statuses["building"] != 1 || statuses["pending"] != 1 {
+		t.Fatalf("one should build and one wait for the same worker: %v", statuses)
+	}
+	if _, err := w.st.AssignDeployment(t.Context(), max(first, second), map[string]string{"worker-1": "worker-2", "worker-2": "worker-1"}[data.AgentID], "{}"); err == nil {
+		t.Fatal("the second version was given to the other worker")
+	}
+}
+
+func TestDataMayBeMissingUntilAVersionServed(t *testing.T) {
 	t.Parallel()
 	w := newWorker(t, "")
 	w.data = true
 	id := w.push()
 	w.do("build", id, "succeeded")
 	w.do("run", id, "failed")
-	if data, found, err := w.st.AppData(t.Context(), "app"); err != nil || !found || data.AgentID != "" {
-		t.Fatalf("%+v %v %v", data, found, err)
-	}
-	// Versions without data leave it alone.
 	w.do("stop", id, "succeeded")
+	w.push()
+	if build := w.take("build"); build.Volume == 0 || !build.New {
+		t.Fatalf("%+v", build)
+	}
+}
+
+func TestVersionWithoutDataLeavesItAlone(t *testing.T) {
+	t.Parallel()
+	w := newWorker(t, "")
+	w.data = true
+	w.deploy()
 	w.data = false
-	next := w.push()
+	w.push()
 	if build := w.take("build"); build.Volume != 0 {
 		t.Fatalf("%+v", build)
 	}
-	w.status(next, "building")
+	if data, found, err := w.st.AppData(t.Context(), "app"); err != nil || !found || !data.Used {
+		t.Fatalf("%+v %v %v", data, found, err)
+	}
 }
 
 func TestReleasedNameGetsOtherData(t *testing.T) {

@@ -131,4 +131,19 @@ report.check("the data can be forgotten after a stop", code == 0 and path in out
 third = release("smokeapp", data=DATA)
 report.check("the next version starts with empty data", reaches(third, "running", "failed") and versions(third) == [third] and volume() not in ("", path), versions(third))
 report.check("the old files are still there", os.path.getsize(path + "/app.db") > 0)
+
+# The steps of docs/operations.md for a backup that moves to another number.
+cancel(third)
+reaches(third, "stopped")
+new = volume()
+sh("""set -e
+cd /root
+tar --numeric-owner -C {root} -czf APP.tar.gz smokeapp/{old}
+install -d -m 0700 /root/restore
+tar --numeric-owner -C /root/restore -xzf APP.tar.gz
+chown -hR {owner}:{owner} /root/restore/smokeapp/{old}
+mv {new} {new}.replaced
+mv /root/restore/smokeapp/{old} {new}""".format(root=ROOT, old=os.path.basename(path), new=new, owner=2_000_000_000 + int(os.path.basename(new))), check=True)
+call("/api/v1/deployments/%d/retry" % third, method="POST", body={})
+report.check("the documented steps bring back a backup under the new number", reaches(third, "running", "failed") and versions(third) == [first, second, third], versions(third))
 sys.exit(finish(report))

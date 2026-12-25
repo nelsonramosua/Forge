@@ -73,7 +73,7 @@ func (s *Server) eligibleAgents(agents []store.Agent, appName string) []store.Ag
 // agentsWithData leaves only the worker that holds the data of an app. Without it the app waits, and the reason is shown, because it must not start with empty data somewhere else.
 func (s *Server) agentsWithData(ctx context.Context, agents []store.Agent, deployment store.Deployment) ([]store.Agent, error) {
 	data, found, err := s.store.AppData(ctx, deployment.AppName)
-	if err != nil || !found || data.AgentID == "" {
+	if err != nil || !found {
 		return agents, err
 	}
 	for _, agent := range agents {
@@ -118,11 +118,14 @@ func (s *Server) claimedPayload(ctx context.Context, task *store.Task) (map[stri
 	}
 	if wanted, _ := payload["data"].(bool); wanted {
 		appName, _ := payload["app_name"].(string)
-		data, err := s.store.EnsureAppData(ctx, appName)
+		data, found, err := s.store.AppData(ctx, appName)
 		if err != nil {
 			return nil, err
 		}
-		payload["volume"], payload["new_volume"] = data.Volume, data.AgentID == ""
+		if !found || data.AgentID != task.AgentID {
+			return nil, fmt.Errorf("the data of app %q is not on this worker", appName)
+		}
+		payload["volume"], payload["new_volume"] = data.Volume, !data.Used
 	}
 	delete(payload, "data")
 	delete(payload, "env_keys")

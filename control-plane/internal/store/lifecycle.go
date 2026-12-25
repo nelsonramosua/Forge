@@ -20,6 +20,7 @@ const (
 	retryMaxDelay  = 15 * time.Minute
 	stopPayload    = `{"action":"stop"}`
 	isStop         = `COALESCE(json_extract(payload_json, '$.action'), '')='stop'`
+	hasData        = `COALESCE(json_extract(config_json, '$.data'), 0)`
 	isActive       = `status IN ('pending', 'in_progress')`
 	// wasLive tells whether a deployment d has ever served.
 	wasLive = `EXISTS (SELECT 1 FROM tasks WHERE deployment_id=d.id AND type='run' AND status='succeeded' AND NOT ` + isStop + `)`
@@ -241,6 +242,13 @@ func (s *Store) AssignDeployment(ctx context.Context, id int64, agentID string, 
 		if err != nil {
 			return err
 		}
+		if usesData, err := t.exists(`SELECT 1 FROM deployments WHERE id=? AND `+hasData, id); err != nil {
+			return err
+		} else if usesData {
+			if err := t.placeAppData(d.AppName, agentID); err != nil {
+				return err
+			}
+		}
 		d.AssignedAgentID, d.AgentState = agentID, AgentStateTree
 		if err := t.setStatus(&d, "building"); err != nil {
 			return err
@@ -305,8 +313,8 @@ func (s *Store) FinishTask(ctx context.Context, taskID int64, outcome Outcome) (
 			if err := t.setStatus(&d, "running"); err != nil {
 				return err
 			}
-			// From now on the data matters, so the app stays with this worker.
-			if err := t.exec(`UPDATE app_data SET agent_id=? WHERE app_name=? AND EXISTS (SELECT 1 FROM deployments WHERE id=? AND json_extract(config_json, '$.data'));`, d.AssignedAgentID, d.AppName, d.ID); err != nil {
+			// From now on the app must not start if its data is missing.
+			if err := t.exec(`UPDATE app_data SET used=1 WHERE app_name=? AND EXISTS (SELECT 1 FROM deployments WHERE id=? AND `+hasData+`);`, d.AppName, d.ID); err != nil {
 				return err
 			}
 			return t.setHealth(d.ID, "healthy", "") // ForgetFailures resets the retries once the app has proved stable.

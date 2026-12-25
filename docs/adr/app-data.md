@@ -20,11 +20,11 @@ An app with `data: true` gets one directory, its volume, on one worker. The app 
 Every deployment has its own UID, but an old and a new version have to use the same files at once. An app with data therefore runs, and is built, under the UID of the volume: 2,000,000,000 + number. Its versions still have separate PID, mount and network namespaces and cgroups.
 
 ### Worker
-- The control plane stores the volume number and the worker in `app_data`. The worker is set when a version with data has served; until then a failed first start may move to another worker **[T]**.
+- The control plane stores the volume number and the worker in `app_data`. The worker is set in the transaction that assigns the first deployment with data, and never changes **[T]**. Setting it only once a version has served would let two versions that start together use two workers.
 - Later versions go only to that worker. While it is offline they stay `pending` with a reason **[M]**. The scheduler never chooses to lose data.
 
 ### Loss
-- The launcher creates a directory only for a volume that has never served. Otherwise a missing one fails the start **[M]**: a disk that is not mounted must not look like a new app.
+- The launcher creates a directory only while no version with the volume has served. Otherwise a missing one fails the start **[M]**: a disk that is not mounted must not look like a new app.
 - Nothing in Forge deletes a volume. `forge data forget` and releasing a name only remove the row, so the next version gets another number and an empty directory **[M]**. An operator frees the space.
 - Numbers are random. After a restore, a counter would hand out numbers that workers already have, possibly to another repository.
 
@@ -38,4 +38,5 @@ Every deployment has its own UID, but an old and a new version have to use the s
 ## Remaining risks
 - A volume has no size limit, as deployment trees have none. One app can fill the disk of its worker.
 - There is no automatic backup of volumes.
+- The files in a volume belong to hostile code. A tool that root runs inside one may follow a link to any file of the worker, so the documented steps only move, archive and unpack whole directories.
 - A compromised agent can ask the launcher to mount the volume of any app on its worker. It can already read their secrets.

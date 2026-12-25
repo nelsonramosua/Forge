@@ -10,12 +10,16 @@ import (
 // maxVolume is the largest volume number that the launcher accepts.
 const maxVolume = 100_000_000
 
-var ErrNoData = errors.New("this app has no persistent data")
+var (
+	ErrNoData        = errors.New("this app has no persistent data")
+	ErrDataElsewhere = errors.New("another worker has the data of this app")
+)
 
-// AppData says where the persistent data of an app is. AgentID is empty while no version that uses it has served, and then the app may still go to any worker.
+// AppData says where the persistent data of an app is. Used tells whether a version with it has served.
 type AppData struct {
 	Volume  int64
 	AgentID string
+	Used    bool
 }
 
 type rowQuerier interface {
@@ -24,7 +28,7 @@ type rowQuerier interface {
 
 func appData(ctx context.Context, db rowQuerier, app string) (AppData, bool, error) {
 	var data AppData
-	err := db.QueryRowContext(ctx, `SELECT volume, agent_id FROM app_data WHERE app_name=?;`, app).Scan(&data.Volume, &data.AgentID)
+	err := db.QueryRowContext(ctx, `SELECT volume, agent_id, used FROM app_data WHERE app_name=?;`, app).Scan(&data.Volume, &data.AgentID, &data.Used)
 	if err == sql.ErrNoRows {
 		return AppData{}, false, nil
 	}
@@ -36,24 +40,25 @@ func (s *Store) AppData(ctx context.Context, app string) (AppData, bool, error) 
 	return appData(ctx, s.db, app)
 }
 
-// EnsureAppData returns the volume of an app and chooses one first if needed.
-func (s *Store) EnsureAppData(ctx context.Context, app string) (AppData, error) {
-	var data AppData
-	err := s.inTx(ctx, func(tx *sql.Tx) error {
-		// A number that is taken is left out like an app that has a volume, so the loop tries again.
-		for found := false; !found; {
-			volume := 1 + rand.Int64N(maxVolume) // #nosec G404 -- a number that is unlikely to repeat, not a secret.
-			if _, err := tx.ExecContext(ctx, `INSERT INTO app_data(app_name, volume) VALUES(?, ?) ON CONFLICT DO NOTHING;`, app, volume); err != nil {
-				return err
-			}
-			var err error
-			if data, found, err = appData(ctx, tx, app); err != nil {
-				return err
-			}
+// placeAppData ties the data of an app to the worker of its first deployment. Every later one has to go there too, also while no version has served, because two versions may start at the same time.
+func (t *transition) placeAppData(app string, agentID string) error {
+	for {
+		data, found, err := appData(t.ctx, t.tx, app)
+		if err != nil {
+			return err
 		}
-		return nil
-	})
-	return data, err
+		if found && data.AgentID != agentID {
+			return ErrDataElsewhere
+		}
+		if found {
+			return nil
+		}
+		// If the number is taken, nothing is inserted and the loop tries another one.
+		volume := 1 + rand.Int64N(maxVolume) // #nosec G404 -- a number that is unlikely to repeat, not a secret.
+		if err := t.exec(`INSERT INTO app_data(app_name, volume, agent_id) VALUES(?, ?, ?) ON CONFLICT DO NOTHING;`, app, volume, agentID); err != nil {
+			return err
+		}
+	}
 }
 
 // ForgetAppData makes the next deployment of an app start with an empty volume on any worker. The files stay where they are. It returns what was forgotten.

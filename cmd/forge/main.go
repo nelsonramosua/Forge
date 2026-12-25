@@ -446,12 +446,9 @@ func (c *command) data(ctx context.Context, args []string) error {
 	if err := c.api.call(ctx, method, "/api/v1/apps/"+url.PathEscape(app)+"/data", nil, &data); err != nil {
 		return err
 	}
-	switch {
-	case data.Worker == "":
-		c.say("no version of %s that uses data has served yet", app)
-	case method == "DELETE":
+	if method == "DELETE" {
 		c.say("the next version of %s starts with empty data; the old files are still in /var/lib/forge-data/%s on %s", app, data.Directory, data.Worker)
-	default:
+	} else {
 		c.say("/var/lib/forge-data/%s on %s", data.Directory, data.Worker)
 	}
 	return nil

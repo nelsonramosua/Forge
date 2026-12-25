@@ -362,8 +362,8 @@ func (s *Server) schedulePending(ctx context.Context) error {
 			return err
 		}
 		changed, err := s.store.AssignDeployment(ctx, deployment.ID, agent.ID, string(payloadJSON))
-		if errors.Is(err, store.ErrWrongState) {
-			continue // It was cancelled in the meantime.
+		if errors.Is(err, store.ErrWrongState) || errors.Is(err, store.ErrDataElsewhere) {
+			continue // It was cancelled in the meantime, or has to wait for its worker.
 		}
 		if err != nil {
 			return err

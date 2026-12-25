@@ -49,7 +49,7 @@ The control plane also serves a public landing page and `/api/v1/status`, stores
 
 With `data: true` in `forge.yaml`, an app gets a directory that outlives its deployments. `DATA_DIR` holds its path, `/var/lib/forge-data`, which never changes.
 
-- **It stays on one worker.** Once a version with data has served, every later version runs on the same worker. If that worker is offline, the app waits, and the reason is shown.
+- **It stays on one worker.** The first version with data chooses the worker, and every later one runs there. If that worker is offline, the app waits, and the reason is shown.
 - **Two versions can use it at once.** During an update the old version runs until the new one is healthy. SQLite in WAL mode handles this. An app that needs its files for itself must take a lock and wait, or be stopped before each update.
 - **A rollback does not undo changes to the data.** The older version finds what the newer one wrote.
 - **Builds cannot see it.** Change the schema of a database when the app starts, not in a build command.
