@@ -26,8 +26,8 @@ const (
 	maxFailedProbes   = 3
 	stopRetryInterval = 30 * time.Second
 	maxRetryAttempts  = 3
-	// An app that runs this long gets its retries back.
-	stableAfter         = 10 * time.Minute
+	// An app that runs this long gets its retries back. It has to be longer than an app can keep crashing before the launcher gives up, which is five runs of less than 10 minutes.
+	stableAfter         = time.Hour
 	maxConcurrentProbes = 16
 	portProbeTimeout    = 200 * time.Millisecond
 	taskEventRetention  = 30 * 24 * time.Hour
@@ -102,13 +102,17 @@ func (s *Server) syncRoutes(ctx context.Context) error {
 		if running, err = s.store.LatestRunningDeploymentPerApp(ctx); err != nil {
 			return nil, err
 		}
+		domains, err := s.store.Domains(ctx)
+		if err != nil {
+			return nil, err
+		}
 		var routes []proxy.Route
 		for _, deployment := range running {
 			agent, ok := s.cfg.AgentByID(deployment.AssignedAgentID)
 			if !ok || deployment.TargetPort <= 0 || deployment.Host == "" {
 				continue
 			}
-			routes = append(routes, proxy.Route{App: deployment.AppName, Host: deployment.Host, Dial: net.JoinHostPort(agent.Address, strconv.Itoa(deployment.TargetPort))})
+			routes = append(routes, proxy.Route{App: deployment.AppName, Hosts: append([]string{deployment.Host}, domains[deployment.AppName]...), Dial: net.JoinHostPort(agent.Address, strconv.Itoa(deployment.TargetPort))})
 		}
 		return routes, nil
 	})

@@ -20,7 +20,7 @@ A real run, recorded with `scripts/record-demo.sh`. A local repository stands in
    - Starts the application process.
    - Runs health checks to confirm it is live.
    - Updates the reverse proxy so traffic reaches it at `your-app.yourdomain.com`.
-4. Logs stream in real time. If the health checks fail, Forge marks the deployment failed, stops what is left of it and tries again up to three times. An app that has run for 10 minutes gets its retries back. The previous version keeps serving until the new one is healthy.
+4. Logs stream in real time. If the health checks fail, Forge marks the deployment failed, stops what is left of it and tries again up to three times. An app that has run for an hour gets its retries back. The previous version keeps serving until the new one is healthy.
 
 Forge also exposes a public status page at `/`, a public aggregate status endpoint at `/api/v1/status`, and a reserved `admin` subdomain for the bundled admin console example in `examples/forge-admin`.
 
@@ -198,7 +198,9 @@ deployments row: status=pending
     ▼ app is live at https://{app}.{base-domain}
 ```
 
-If health checks fail or the app exits: the launcher kills the whole cgroup, and the agent reports `failed` if this happens before the app is live. The previous deployment keeps its route in that case. A live app fails after three failed probes in a row, and a retry starts it again.
+If the health checks fail or the app exits before it is live, the agent stops what is left and reports `failed`; the previous deployment keeps its route. If a live app exits, the launcher starts it again in the same place after 1, 2, 4 and 8 seconds, without a new build. An app that does not recover fails after three failed probes in a row, and the control plane then builds and starts it again.
+
+A stop, also of the old version after an update, sends `SIGTERM` to every process of the app and kills what is left after 10 seconds, so open requests can finish.
 
 Manual deployments use the same manifest parsing and scheduling path. `POST /api/v1/deployments` validates the repo and branch, resolves HEAD inside the control plane when no commit is supplied, parses `forge.yaml`, creates a pending deployment, and returns the resolved deployment view. Rollbacks create a new deployment from the selected deployment's stored `repo_url` and `commit_sha`, then re-parse `forge.yaml` at that commit.
 
@@ -405,6 +407,8 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `DELETE` | `/api/v1/apps/{app}/secrets/{key}` | admin | Delete a secret |
 | `DELETE` | `/api/v1/apps/{app}` | admin | Release an app name and delete its secrets; the app must be stopped |
 | `GET` | `/api/v1/apps/{app}/secrets` | admin | List secret key names (not values) |
+| `GET` | `/api/v1/apps/{app}/domains` | admin | List the additional [domains](docs/operations.md#domains) of an app |
+| `PUT`, `DELETE` | `/api/v1/apps/{app}/domains/{domain}` | admin | Lead a domain to an app or take it away; `409` if another app has it |
 | `GET` | `/api/v1/repos` | admin | List allowed repos, source, credential status, and credential scope |
 | `POST` | `/api/v1/repos` | admin | Add an admin-managed allowed repo |
 | `DELETE` | `/api/v1/repos/{owner}/{repo}` | admin | Remove an admin-managed allowed repo |
@@ -464,9 +468,11 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_AGENT_USER` | — | `forge` | Launcher: the only user allowed to connect |
 | `FORGE_BUILD_TIMEOUT` | — | `1800` | Agent: max time for all build commands, in seconds |
 | `FORGE_GIT_TIMEOUT` | — | `300` | Agent: max time per git command, in seconds |
+| `FORGE_MIN_DISK_FREE_PERCENT` | — | `5` | Agent: a build fails at once if less of the disk is free |
 | `FORGE_AGENT_POLL_SECONDS` | — | `2` | Agent: pause between two requests for work |
 | `FORGE_METRICS_SOCKET` | — | `/tmp/forge-agent-metrics.sock` | Agent: Unix socket for worker metrics |
 | `FORGE_EXPORTER_ADDR` | — | `:9108` | Exporter listen address |
+| `FORGE_DATA_BACKUP_METRICS` | — | `/var/lib/forge-data-backup/metrics` | Exporter: result of the last backup of app data |
 | `FORGE_AGENT_METRICS_SOCKET` | — | `/tmp/forge-agent-metrics.sock` | Exporter source Unix socket |
 
 ---
@@ -556,6 +562,7 @@ The `admin` subdomain is reserved. To deploy the bundled admin console at `admin
 | Isolation model | cgroups v2 + Linux namespaces | Docker, containerd | No daemon dependency; exercises Linux primitives directly; no unisolated fallback |
 | Infrastructure | Terraform (AWS + OCI) + Ansible | Docker Compose, k8s | Reproducible cloud infrastructure with clear separation between provisioning and configuration |
 | Updates | Start the new version, switch the route, then stop the old one | Stop first, then start | If the new version fails, the old one never stopped serving |
+| Crashed app | The launcher starts it again from the same tree | A new build each time | Back in seconds instead of after a build; the control plane still takes over when that does not help |
 | Rollback | New deployment of an earlier commit | Keep old processes or build artifacts | Uses the same path as every deployment; costs a rebuild |
 
 ---

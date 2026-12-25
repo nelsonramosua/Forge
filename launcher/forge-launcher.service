@@ -9,8 +9,9 @@ Restart=always
 RestartSec=2
 # Apps live in this unit's cgroup: they stop with the launcher and share its address filter.
 Delegate=yes
-KillMode=control-group
-TimeoutStopSec=6
+# The launcher itself asks the apps to end. systemd kills what is left.
+KillMode=mixed
+TimeoutStopSec=15
 StateDirectory=forge-apps forge-data
 StateDirectoryMode=0755
 RuntimeDirectory=forge-launcher

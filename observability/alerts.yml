@@ -28,6 +28,15 @@ groups:
           summary: "The Forge worker {{ $labels.instance }} does not answer."
           description: Its exporter cannot be reached or the agent behind it is not running.
 
+      - alert: ForgeWorkerDiskFull
+        expr: forge_agent_disk_free_ratio < 0.15
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The disk of the Forge worker {{ $labels.instance }} is almost full."
+          description: Less than 15 percent is free. Below 5 percent the worker refuses builds, and a full disk affects every app on it.
+
       - alert: ForgeRoutesOutOfSync
         expr: forge_routes_in_sync == 0
         for: 5m
@@ -46,6 +55,14 @@ groups:
           summary: "{{ $value }} Forge app(s) {{ $labels.state }}."
           description: The app fails its health checks, or its last deployment failed and nothing is running.
 
+      - alert: ForgeAppsRestarting
+        expr: increase(forge_agent_app_restarts_total[30m]) > 3
+        labels:
+          severity: ticket
+        annotations:
+          summary: "Apps on {{ $labels.instance }} keep crashing."
+          description: The launcher started apps again more than three times in half an hour. Their logs have the exit status and the last output.
+
       - alert: ForgeDeploymentFailures
         expr: increase(forge_deployment_failures_total[10m]) > 0
         labels:
@@ -62,3 +79,12 @@ groups:
         annotations:
           summary: The Forge database has no recent backup.
           description: The daily job forge-backup.service has not finished for more than 36 hours.
+
+      - alert: ForgeDataBackupFailing
+        expr: forge_data_backup_failed > 0 or time() - forge_data_backup_timestamp_seconds > 36 * 3600
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The persistent data {{ with $labels.app }}of {{ . }} {{ end }}on {{ $labels.instance }} has no recent backup."
+          description: The daily job forge-data-backup.service failed for this app or has not finished for more than 36 hours. Its journal says why.

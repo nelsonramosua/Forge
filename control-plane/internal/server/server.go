@@ -472,12 +472,26 @@ func (s *Server) handleListApps(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	domains, err := s.store.Domains(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
 	views := make([]deploymentView, 0, len(deployments))
 	for _, deployment := range deployments {
 		view := toDeploymentView(deployment)
+		view.Domains = domains[deployment.AppName]
 		if activeDeployment, ok := runningByApp[deployment.AppName]; ok {
 			view.ActiveDeploymentID = activeDeployment.ID
 			view.ActiveStatus = activeDeployment.Status
+		}
+		data, found, err := s.store.AppData(r.Context(), deployment.AppName)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		if found {
+			view.DataWorker, view.DataDirectory = data.AgentID, dataDirectory(deployment.AppName, data)
 		}
 		applyDeploymentHealth(&view, healthByID[deployment.ID])
 		views = append(views, view)
@@ -668,8 +682,7 @@ func (s *Server) handleRepoCredentialPut(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *Server) handleTLSAsk(w http.ResponseWriter, r *http.Request) {
-	// Caddy calls this during On-Demand TLS. Only the base domain and hosts with
-	// running deployments are allowed to receive certificates.
+	// Caddy calls this during On-Demand TLS. Only the base domain and the hosts and domains of running apps may receive certificates.
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w)
 		return
@@ -696,7 +709,7 @@ func (s *Server) tlsDomainAllowed(ctx context.Context, domain string) (bool, err
 		return true, nil
 	}
 	if !strings.HasSuffix(domain, "."+base) {
-		return false, nil
+		return s.store.HasRunningAppWithDomain(ctx, domain)
 	}
 	return s.store.HasRunningDeploymentHost(ctx, domain)
 }
@@ -1111,6 +1124,10 @@ func (s *Server) handleAppSubroutes(w http.ResponseWriter, r *http.Request) {
 	}
 	if len(parts) == 2 && parts[1] == "data" {
 		s.handleAppData(w, r, appName)
+		return
+	}
+	if (len(parts) == 2 || len(parts) == 3) && parts[1] == "domains" {
+		s.handleAppDomains(w, r, appName, strings.Join(parts[2:], ""))
 		return
 	}
 	if len(parts) < 2 || parts[1] != "secrets" {
@@ -2048,6 +2065,9 @@ type deploymentView struct {
 	TargetPort         int        `json:"target_port"`
 	ActiveDeploymentID int64      `json:"active_deployment_id,omitempty"`
 	ActiveStatus       string     `json:"active_status,omitempty"`
+	Domains            []string   `json:"domains,omitempty"`
+	DataWorker         string     `json:"data_worker,omitempty"`
+	DataDirectory      string     `json:"data_directory,omitempty"`
 	HealthStatus       string     `json:"health_status,omitempty"`
 	HealthReason       string     `json:"health_reason,omitempty"`
 	HealthCheckedAt    *time.Time `json:"health_checked_at,omitempty"`

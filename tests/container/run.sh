@@ -36,8 +36,8 @@ units "${ROOT_DIR}" "${STAGE}/units"
 
 if [[ "${SCRIPT}" == "upgrade.py" ]]; then
   # The published binaries of the last release, with the units of its tag.
-  RELEASE="v2.0.0"
-  RELEASE_SHA256="3e7300c716772c63b531e05694f41969b539d5713a0dc89b273b848ed8dcefe2"
+  RELEASE="v3.0.0"
+  RELEASE_SHA256="8fd10cf91b71538c02e959f7825bbc6f26da242da81191529189f3f65479b0bb"
   curl -fsSL --retry 3 -o "${STAGE}/release.tar.gz" "https://github.com/nelsonramosua/Forge/releases/download/${RELEASE}/forge-linux-amd64.tar.gz"
   echo "${RELEASE_SHA256}  ${STAGE}/release.tar.gz" | sha256sum --check --quiet
   mkdir -p "${STAGE}/old/bin" "${STAGE}/old/source"

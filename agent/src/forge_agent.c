@@ -23,6 +23,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
@@ -58,6 +59,7 @@ struct agent_config {
     int poll_sleep_seconds;
     int build_timeout_seconds;
     int git_timeout_seconds;
+    int min_disk_free_percent;
 };
 
 struct http_response {
@@ -110,6 +112,7 @@ struct metrics_state {
     long memory_used;
     long memory_capacity;
     int running_processes;
+    long app_restarts;
     time_t last_heartbeat;
 };
 
@@ -162,6 +165,7 @@ static void load_config(struct agent_config *cfg) {
     }
     cfg->build_timeout_seconds = positive_env("FORGE_BUILD_TIMEOUT", 1800);
     cfg->git_timeout_seconds = positive_env("FORGE_GIT_TIMEOUT", 300);
+    cfg->min_disk_free_percent = positive_env("FORGE_MIN_DISK_FREE_PERCENT", 5);
     const char *agent_id = getenv("FORGE_AGENT_ID");
     if (agent_id && agent_id[0]) {
         snprintf(cfg->agent_id, sizeof(cfg->agent_id), "%s", agent_id);
@@ -1053,6 +1057,7 @@ static bool forward_chunk(const struct agent_config *cfg) {
     }
     pthread_mutex_lock(&metrics.mu);
     metrics.running_processes = (int)task_json_long_default(response, "running", 0);
+    metrics.app_restarts = task_json_long_default(response, "restarts", 0);
     pthread_mutex_unlock(&metrics.mu);
     char *data = json_value_strdup(json_object_get(response, "data"));
     if (!data) {
@@ -1390,10 +1395,25 @@ static bool run_build_commands(const struct agent_config *cfg, const struct task
     return true;
 }
 
+/* Returns the free part of the filesystem that holds a path, or 1 if it cannot be read. */
+static double disk_free_ratio(const char *path) {
+    struct statvfs fs;
+    if (statvfs(path, &fs) != 0 || fs.f_blocks == 0) {
+        return 1.0;
+    }
+    return (double)fs.f_bavail / (double)fs.f_blocks;
+}
+
 static int run_build_task(const struct agent_config *cfg, const struct task *task) {
     char error[320] = "";
     if (!task->commit_sha[0]) {
         complete_task(cfg, task->id, task->request_id, "failed", "task has no commit sha", 0, 0);
+        return 1;
+    }
+    /* A full disk would also stop the apps that run here. */
+    if (disk_free_ratio(cfg->app_root) * 100 < cfg->min_disk_free_percent) {
+        snprintf(error, sizeof(error), "the disk of the worker is almost full: less than %d%% is free", cfg->min_disk_free_percent);
+        complete_task(cfg, task->id, task->request_id, "failed", error, 0, 0);
         return 1;
     }
     json_value_t *prepared = launcher_operation(cfg, task, "prepare", NULL, error, sizeof(error));
@@ -1486,6 +1506,10 @@ static int run_app_task(const struct agent_config *cfg, const struct task *task)
         }
         /* Checked again after the probe: if the app died meanwhile, something else answered on its port. */
         if (health_check_once(address, task->port, task->health_path, task->health_timeout_ms) && launcher_app_running(cfg, task, error, sizeof(error))) {
+            /* From here on the launcher starts the app again if it ends. One that never worked fails at once instead. */
+            if (!launcher_simple(cfg, task, "keep", NULL, error, sizeof(error))) {
+                break;
+            }
             complete_task(cfg, task->id, task->request_id, "succeeded", "health checks passed", pid, task->port);
             return 0;
         }
@@ -1679,6 +1703,7 @@ static void *metrics_server_thread(void *arg) {
         long memory_used = metrics.memory_used;
         long memory_cap = metrics.memory_capacity;
         int processes = metrics.running_processes;
+        long restarts = metrics.app_restarts;
         time_t last = metrics.last_heartbeat;
         pthread_mutex_unlock(&metrics.mu);
 
@@ -1695,14 +1720,22 @@ static void *metrics_server_thread(void *arg) {
                     "# HELP forge_agent_processes Running app processes launched by the agent.\n"
                     "# TYPE forge_agent_processes gauge\n"
                     "forge_agent_processes %d\n"
+                    "# HELP forge_agent_app_restarts_total Apps started again after they ended by themselves, since the launcher started.\n"
+                    "# TYPE forge_agent_app_restarts_total counter\n"
+                    "forge_agent_app_restarts_total %ld\n"
                     "# HELP forge_agent_last_heartbeat_seconds Last heartbeat unix timestamp.\n"
                     "# TYPE forge_agent_last_heartbeat_seconds gauge\n"
-                    "forge_agent_last_heartbeat_seconds %ld\n",
+                    "forge_agent_last_heartbeat_seconds %ld\n"
+                    "# HELP forge_agent_disk_free_ratio Free part of the filesystem with the deployments.\n"
+                    "# TYPE forge_agent_disk_free_ratio gauge\n"
+                    "forge_agent_disk_free_ratio %.4f\n",
                     cpu_used,
                     memory_used,
                     memory_cap,
                     processes,
-                    (long)last);
+                    restarts,
+                    (long)last,
+                    disk_free_ratio(cfg->app_root));
         int body_len = body ? (int)strlen(body) : 0;
         char header[256];
         int header_len = snprintf(header, sizeof(header),

@@ -250,11 +250,12 @@ function renderSelectedApp() {
   appTitle.textContent = app.app_name;
   renderDefinitionList(appMeta, {
     Status: app.status,
-    Host: app.host,
+    Host: [app.host, ...(app.domains || [])].join(', '),
     Health: app.health_reason || app.health_status || '-',
     'Latest deployment': app.id,
     'Active deployment': app.active_deployment_id || '-',
     Repo: repoFromURL(app.repo_url),
+    Data: app.data_directory ? `/var/lib/forge-data/${app.data_directory} on ${app.data_worker}` : 'none',
   });
   loadSecrets(app.app_name).catch(showError);
 }

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -37,11 +39,11 @@ func (c *Caddy) Enabled() bool {
 	return c != nil && c.adminURL != ""
 }
 
-// Route sends the requests for a host to an app.
+// Route sends the requests for some hosts to an app.
 type Route struct {
-	App  string
-	Host string
-	Dial string
+	App   string
+	Hosts []string
+	Dial  string
 }
 
 // Sync makes the routes in Caddy match the wanted ones and leaves every route that Forge did not create. It loads a new configuration only if something differs, for example after Caddy restarted. The wanted routes are read under the lock, so that a slow call cannot put back an old route.
@@ -56,31 +58,52 @@ func (c *Caddy) Sync(ctx context.Context, wanted func(context.Context) ([]Route,
 	if err != nil {
 		return err
 	}
-	current := ensureRoutes(cfg)
+	server := appServer(cfg)
+	current, _ := server["routes"].([]interface{})
 	next := make([]interface{}, 0, len(current)+len(routes))
 	for _, route := range routes {
 		next = append(next, appRoute(route))
 	}
-	for _, route := range current {
-		if m, ok := route.(map[string]interface{}); ok {
-			if id, _ := m["@id"].(string); strings.HasPrefix(id, routePrefix) {
-				continue
-			}
+	next = append(next, withoutApps(current)...)
+	changed := len(current) != len(next) || (len(next) > 0 && !reflect.DeepEqual(current, next))
+	server["routes"] = next
+	// An earlier version could put the routes in another server, and Caddy refuses a configuration with the same ID twice.
+	servers := ensureMap(ensureMap(ensureMap(cfg, "apps"), "http"), "servers")
+	for _, value := range servers {
+		other, _ := value.(map[string]interface{})
+		found, _ := other["routes"].([]interface{})
+		if kept := withoutApps(found); len(kept) != len(found) && !sameMap(other, server) {
+			other["routes"], changed = kept, true
 		}
-		next = append(next, route)
 	}
-	if reflect.DeepEqual(current, next) {
+	if !changed {
 		return nil
 	}
-	setRoutes(cfg, next)
 	return c.putConfig(ctx, cfg)
 }
 
+// withoutApps leaves out the routes that Forge created.
+func withoutApps(routes []interface{}) []interface{} {
+	return slices.DeleteFunc(slices.Clone(routes), func(route interface{}) bool {
+		m, _ := route.(map[string]interface{})
+		id, _ := m["@id"].(string)
+		return strings.HasPrefix(id, routePrefix)
+	})
+}
+
+func sameMap(a map[string]interface{}, b map[string]interface{}) bool {
+	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
+}
+
 func appRoute(route Route) map[string]interface{} {
+	hosts := make([]interface{}, len(route.Hosts))
+	for i, host := range route.Hosts {
+		hosts[i] = host
+	}
 	return map[string]interface{}{
 		"@id": routePrefix + route.App,
 		"match": []interface{}{
-			map[string]interface{}{"host": []interface{}{route.Host}},
+			map[string]interface{}{"host": hosts},
 		},
 		"handle": []interface{}{
 			map[string]interface{}{
@@ -158,28 +181,28 @@ func baseConfig() map[string]interface{} {
 	}
 }
 
-func ensureRoutes(cfg map[string]interface{}) []interface{} {
-	apps := ensureMap(cfg, "apps")
-	httpApp := ensureMap(apps, "http")
+// appServer returns the server that gets the routes of the apps: the one for HTTPS. Caddy numbers the servers of a Caddyfile by their addresses, so another site can change their names. Without HTTPS it is the first one.
+func appServer(cfg map[string]interface{}) map[string]interface{} {
+	httpApp := ensureMap(ensureMap(cfg, "apps"), "http")
 	servers := ensureMap(httpApp, "servers")
-	srv0 := ensureMap(servers, "srv0")
-	if _, ok := srv0["listen"]; !ok {
-		srv0["listen"] = []interface{}{":80"}
+	port := ":443"
+	if custom, ok := httpApp["https_port"].(float64); ok {
+		port = fmt.Sprintf(":%.0f", custom)
 	}
-	routes, ok := srv0["routes"].([]interface{})
-	if !ok {
-		routes = []interface{}{}
-		srv0["routes"] = routes
+	for _, name := range slices.Sorted(maps.Keys(servers)) {
+		server, _ := servers[name].(map[string]interface{})
+		listen, _ := server["listen"].([]interface{})
+		for _, address := range listen {
+			if text, _ := address.(string); strings.HasSuffix(text, port) {
+				return server
+			}
+		}
 	}
-	return routes
-}
-
-func setRoutes(cfg map[string]interface{}, routes []interface{}) {
-	apps := ensureMap(cfg, "apps")
-	httpApp := ensureMap(apps, "http")
-	servers := ensureMap(httpApp, "servers")
-	srv0 := ensureMap(servers, "srv0")
-	srv0["routes"] = routes
+	server := ensureMap(servers, "srv0")
+	if _, ok := server["listen"]; !ok {
+		server["listen"] = []interface{}{":80"}
+	}
+	return server
 }
 
 func ensureMap(parent map[string]interface{}, key string) map[string]interface{} {

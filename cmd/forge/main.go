@@ -39,6 +39,9 @@ const usage = `Usage: forge COMMAND [ARGUMENTS]
       --detach                  do not wait
   data APP                      show where the persistent data of an app is
   data forget APP               let the next version start with empty data on any worker
+  domains APP                   list the additional domains of an app
+  domains add APP DOMAIN        lead a domain to an app
+  domains rm APP DOMAIN         take a domain away from an app
   secrets APP                   list the names of the secrets
   secrets set APP KEY           store a secret, read from standard input
       --repo OWNER/REPO         needed before the first deployment
@@ -94,7 +97,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, in io.R
 	commands := map[string]func(*command, context.Context, []string) error{
 		"apps": (*command).apps, "deployments": (*command).deployments, "workers": (*command).workers, "deploy": (*command).deploy,
 		"logs": (*command).logs, "stop": (*command).stop, "retry": (*command).retry, "rollback": (*command).rollback,
-		"secrets": (*command).secrets, "data": (*command).data, "repos": (*command).repos, "webhook-secret": (*command).webhookSecret,
+		"secrets": (*command).secrets, "data": (*command).data, "domains": (*command).domains, "repos": (*command).repos, "webhook-secret": (*command).webhookSecret,
 	}
 	execute, ok := commands[args[0]]
 	if !ok {
@@ -452,6 +455,40 @@ func (c *command) data(ctx context.Context, args []string) error {
 		c.say("/var/lib/forge-data/%s on %s", data.Directory, data.Worker)
 	}
 	return nil
+}
+
+func (c *command) domains(ctx context.Context, args []string) error {
+	args, err := parse(noFlags(), args, 1, 3)
+	if err != nil {
+		return err
+	}
+	path := func(app string) string { return "/api/v1/apps/" + url.PathEscape(app) + "/domains" }
+	switch {
+	case len(args) == 1:
+		var found struct {
+			Domains []string `json:"domains"`
+		}
+		if err := c.api.call(ctx, "GET", path(args[0]), nil, &found); err != nil {
+			return err
+		}
+		for _, domain := range found.Domains {
+			c.say("%s", domain)
+		}
+		return nil
+	case len(args) == 3 && args[0] == "add":
+		if err := c.api.call(ctx, "PUT", path(args[1])+"/"+url.PathEscape(args[2]), nil, nil); err != nil {
+			return err
+		}
+		c.say("%s leads to %s once its DNS record points at the control plane", args[2], args[1])
+		return nil
+	case len(args) == 3 && args[0] == "rm":
+		if err := c.api.call(ctx, "DELETE", path(args[1])+"/"+url.PathEscape(args[2]), nil, nil); err != nil {
+			return err
+		}
+		c.say("%s no longer leads to %s", args[2], args[1])
+		return nil
+	}
+	return errUsage
 }
 
 // repoPath returns the API path of a repository.

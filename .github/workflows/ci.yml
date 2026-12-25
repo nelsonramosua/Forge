@@ -235,7 +235,7 @@ jobs:
           severity: warning
 
       - name: shellcheck (container tests)
-        run: shellcheck --severity=warning tests/container/run.sh tests/ansible/run.sh infra/ansible/files/forge-backup
+        run: shellcheck --severity=warning tests/container/run.sh tests/ansible/run.sh infra/ansible/files/forge-backup infra/ansible/files/forge-data-backup
 
   # 7. forge.yaml examples validation
   forgeyaml:
@@ -309,7 +309,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [e2e, isolation, lifecycle, fail_closed, trees, builds, protocol, state, backup, two_workers, upgrade, network, data]
+        suite: [e2e, isolation, lifecycle, fail_closed, trees, builds, protocol, state, backup, two_workers, upgrade, network, data, data_backup, resilience]
     steps:
       - uses: actions/checkout@v6
 

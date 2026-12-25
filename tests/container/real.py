@@ -167,5 +167,5 @@ def finish(report):
     if report.failed:
         print(json.dumps({"agents": call("/api/v1/agents")[1], "deployment": deployment()}, indent=1)[-3000:])
         print(open("/srv/control.log").read()[-3000:])
-        print(sh("journalctl -u forge-agent -u forge-launcher -n 40 -o cat --no-pager"))
+        print(sh("journalctl -u forge-agent -u forge-launcher -n 40 -o short-precise --no-pager"))
     return report.finish()

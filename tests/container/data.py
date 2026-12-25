@@ -129,7 +129,7 @@ reaches(second, "stopped")
 code, output = forge("data forget smokeapp")
 report.check("the data can be forgotten after a stop", code == 0 and path in output, output)
 third = release("smokeapp", data=DATA)
-report.check("the next version starts with empty data", reaches(third, "running", "failed") and versions(third) == [third] and volume() not in ("", path), versions(third))
+report.check("the next version starts with empty data", reaches(third, "running", "failed", timeout=150) and versions(third) == [third] and volume() not in ("", path), versions(third))
 report.check("the old files are still there", os.path.getsize(path + "/app.db") > 0)
 
 # The steps of docs/operations.md for a backup that moves to another number.

@@ -44,6 +44,7 @@ The other container tests use a fake control plane and can run at the same time:
 ```sh
 tests/container/run.sh isolation.py    # apps and hostile builds try to reach tokens, secrets, files and processes
 tests/container/run.sh lifecycle.py    # limits, logs, stop, agent and launcher restarts
+tests/container/run.sh resilience.py   # open requests during a stop, crashed apps, apps that keep crashing
 tests/container/run.sh builds.py       # build limits, timeouts, output, agent crash
 tests/container/run.sh state.py        # updates, cancels, killed agent and control plane, crashed app
 tests/container/run.sh backup.py       # backup job and restore
@@ -51,7 +52,8 @@ tests/container/run.sh protocol.py     # heartbeats, lost reports, damaged respo
 tests/container/run.sh two_workers.py  # two workers: spreading, a cut network, revoking one
 tests/container/run.sh network.py      # what apps and builds can reach, name lookups, ports
 tests/container/run.sh data.py         # persistent data: updates, restarts, builds, missing and forgotten data
-tests/container/run.sh upgrade.py      # upgrade from the published v2.0.0, needs network access
+tests/container/run.sh data_backup.py  # backups of data that is being written, hostile files, killed job, restore
+tests/container/run.sh upgrade.py      # upgrade from the published v3.0.0, needs network access
 tests/container/run.sh trees.py        # hostile and large trees, state that must not pass between apps
 tests/container/run.sh fail_closed.py  # refused requests, and hosts without cgroups, namespaces or a recent kernel
 ```

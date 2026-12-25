@@ -37,6 +37,8 @@ The systemd units deny access to common instance metadata addresses, so neither 
 - Going over `resources.memory` kills the whole app, because swap is not available. `resources.cpu` is a hard limit, and an app can have at most 512 processes and threads.
 - `HOME` and the checkout keep the same path during build and runtime, so virtualenvs keep working. A retry starts from an empty tree, and `stop` deletes it: keep files that matter in [persistent data](#persistent-data).
 - Builds get the same limits as the app, except for 2048 processes and threads. A compiler often needs more memory than the program: `go build` was killed at 128M and worked at 512M for `examples/signal-hub`. All commands of a build share 30 minutes by default.
+- An app that is stopped or replaced by a new version gets `SIGTERM`, in every process, and has 10 seconds to finish open requests and close its files. After that it is killed. The app has to handle the signal for that: many servers do, such as gunicorn, but a plain Go, Node.js or Python program ends at once unless it asks for something else.
+- An app that exits, for whatever reason, is started again from the same checkout, after a second at first and then after longer waits. After four times without 10 minutes of stable running in between it is built again. The log says when and why.
 - `/tmp` of a build is kept on disk until the deployment is stopped and is shared by its commands. `/tmp` of an app counts towards its memory limit.
 - It has a network of its own. Listen on `0.0.0.0:$PORT`: an app that listens only on `127.0.0.1` fails its health check. No other port can be reached from outside.
 - It can open connections to the internet and the private network over IPv4, but not to other apps on the worker or to the worker itself. Call another app through its public address.
@@ -53,7 +55,8 @@ With `data: true` in `forge.yaml`, an app gets a directory that outlives its dep
 - **Two versions can use it at once.** During an update the old version runs until the new one is healthy. SQLite in WAL mode handles this. An app that needs its files for itself must take a lock and wait, or be stopped before each update.
 - **A rollback does not undo changes to the data.** The older version finds what the newer one wrote.
 - **Builds cannot see it.** Change the schema of a database when the app starts, not in a build command.
-- **Forge never deletes it**, limits its size or backs it up. A full disk affects every app on the worker. See [Data of apps](operations.md#data-of-apps).
+- **Forge never deletes it** and does not limit its size. A full disk affects every app on the worker.
+- **It is backed up every day** on the same worker. A running app is paused for a moment while its files are copied. See [Data of apps](operations.md#data-of-apps).
 
 ## Ports
 
