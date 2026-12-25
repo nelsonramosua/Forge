@@ -156,6 +156,22 @@ func TestDataForgetNeedsItsOwnWord(t *testing.T) {
 	}
 }
 
+func TestDomains(t *testing.T) {
+	answer := always(`{"app":"shop","domains":["example.org","www.example.org"]}`)
+	server := newFake(t, map[string]func() string{"GET /api/v1/apps/shop/domains": answer, "PUT /api/v1/apps/shop/domains/example.org": answer, "DELETE /api/v1/apps/shop/domains/example.org": answer})
+	if out, err := server.run("", "domains", "shop"); err != nil || out != "example.org\nwww.example.org\n" {
+		t.Fatalf("%q %v", out, err)
+	}
+	for _, word := range []string{"add", "rm"} {
+		if out, err := server.run("", "domains", word, "shop", "example.org"); err != nil || !strings.HasPrefix(out, "example.org ") {
+			t.Fatalf("%s: %q %v", word, out, err)
+		}
+	}
+	if _, err := server.run("", "domains", "shop", "example.org"); !errors.Is(err, errUsage) || len(server.requests) != 3 {
+		t.Fatalf("%v, %v", err, server.requests)
+	}
+}
+
 func TestReposAreListed(t *testing.T) {
 	server := newFake(t, map[string]func() string{"GET /api/v1/repos": always(`{"repos":[{"repo":"me/shop","source":"admin","has_credential":true}]}`)})
 	if out, err := server.run("", "repos"); err != nil || !strings.Contains(out, "me/shop     admin   yes") {

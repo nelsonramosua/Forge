@@ -47,6 +47,19 @@ Prometheus and Alertmanager listen only on loopback. Open them through SSH:
 ssh -L 9090:127.0.0.1:9090 -L 9093:127.0.0.1:9093 ubuntu@CONTROL_PLANE_PUBLIC_IP
 ```
 
+## Domains
+
+Every app has the address `APP.BASE_DOMAIN`. To lead another domain to it as well:
+
+1. Run `forge domains add APP www.example.org`. The app has to exist, and a domain leads to one app only.
+2. At your DNS provider, point the domain at the control plane: a CNAME to `APP.BASE_DOMAIN`, or an A record with its public IP for a name like `example.org`, which cannot have a CNAME.
+
+Caddy gets the certificate at the first visit, but only while the app runs. `forge domains rm APP www.example.org` takes the domain away again, and releasing the app frees its domains.
+
+- Only an operator can add a domain. It is not part of `forge.yaml`, because a repository could then claim the domain of another app.
+- With `forge_caddy_dns_cloudflare_enabled`, Caddy proves the ownership of every domain through Cloudflare. The API token then needs access to the zone of each domain that you add.
+- Remove a domain here before you give up its DNS record or let it expire.
+
 ## Backups
 
 `forge-backup.timer` copies the database to `/var/backups/forge` every day and keeps the copies for 14 days. The playbook also takes a copy before it installs a different control plane. Each copy is checked before it gets its name, and the alert `ForgeBackupMissing` fires when the last one is older than 36 hours.

@@ -407,6 +407,8 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `DELETE` | `/api/v1/apps/{app}/secrets/{key}` | admin | Delete a secret |
 | `DELETE` | `/api/v1/apps/{app}` | admin | Release an app name and delete its secrets; the app must be stopped |
 | `GET` | `/api/v1/apps/{app}/secrets` | admin | List secret key names (not values) |
+| `GET` | `/api/v1/apps/{app}/domains` | admin | List the additional [domains](docs/operations.md#domains) of an app |
+| `PUT`, `DELETE` | `/api/v1/apps/{app}/domains/{domain}` | admin | Lead a domain to an app or take it away; `409` if another app has it |
 | `GET` | `/api/v1/repos` | admin | List allowed repos, source, credential status, and credential scope |
 | `POST` | `/api/v1/repos` | admin | Add an admin-managed allowed repo |
 | `DELETE` | `/api/v1/repos/{owner}/{repo}` | admin | Remove an admin-managed allowed repo |

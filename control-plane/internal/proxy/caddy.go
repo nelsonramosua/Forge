@@ -37,11 +37,11 @@ func (c *Caddy) Enabled() bool {
 	return c != nil && c.adminURL != ""
 }
 
-// Route sends the requests for a host to an app.
+// Route sends the requests for some hosts to an app.
 type Route struct {
-	App  string
-	Host string
-	Dial string
+	App   string
+	Hosts []string
+	Dial  string
 }
 
 // Sync makes the routes in Caddy match the wanted ones and leaves every route that Forge did not create. It loads a new configuration only if something differs, for example after Caddy restarted. The wanted routes are read under the lock, so that a slow call cannot put back an old route.
@@ -77,10 +77,14 @@ func (c *Caddy) Sync(ctx context.Context, wanted func(context.Context) ([]Route,
 }
 
 func appRoute(route Route) map[string]interface{} {
+	hosts := make([]interface{}, len(route.Hosts))
+	for i, host := range route.Hosts {
+		hosts[i] = host
+	}
 	return map[string]interface{}{
 		"@id": routePrefix + route.App,
 		"match": []interface{}{
-			map[string]interface{}{"host": []interface{}{route.Host}},
+			map[string]interface{}{"host": hosts},
 		},
 		"handle": []interface{}{
 			map[string]interface{}{

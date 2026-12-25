@@ -102,13 +102,17 @@ func (s *Server) syncRoutes(ctx context.Context) error {
 		if running, err = s.store.LatestRunningDeploymentPerApp(ctx); err != nil {
 			return nil, err
 		}
+		domains, err := s.store.Domains(ctx)
+		if err != nil {
+			return nil, err
+		}
 		var routes []proxy.Route
 		for _, deployment := range running {
 			agent, ok := s.cfg.AgentByID(deployment.AssignedAgentID)
 			if !ok || deployment.TargetPort <= 0 || deployment.Host == "" {
 				continue
 			}
-			routes = append(routes, proxy.Route{App: deployment.AppName, Host: deployment.Host, Dial: net.JoinHostPort(agent.Address, strconv.Itoa(deployment.TargetPort))})
+			routes = append(routes, proxy.Route{App: deployment.AppName, Hosts: append([]string{deployment.Host}, domains[deployment.AppName]...), Dial: net.JoinHostPort(agent.Address, strconv.Itoa(deployment.TargetPort))})
 		}
 		return routes, nil
 	})

@@ -56,12 +56,15 @@ func TestSyncWithRealCaddy(t *testing.T) {
 		if got := get("app.test"); got != want {
 			t.Fatalf("%s: got %q, want %q", when, got, want)
 		}
+		if got := get("shop.example"); got != want {
+			t.Fatalf("%s: the second host got %q, want %q", when, got, want)
+		}
 		if got := get("other.test"); got != "fallback" {
 			t.Fatalf("%s: the route of the operator was changed: %q", when, got)
 		}
 	}
 	client := NewCaddy("http://" + admin)
-	routes := []Route{{App: "app", Host: "app.test", Dial: strings.TrimPrefix(app.URL, "http://")}}
+	routes := []Route{{App: "app", Hosts: []string{"app.test", "shop.example"}, Dial: strings.TrimPrefix(app.URL, "http://")}}
 	sync := func() {
 		t.Helper()
 		if err := client.Sync(context.Background(), func(context.Context) ([]Route, error) { return routes, nil }); err != nil {
