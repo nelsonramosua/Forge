@@ -356,6 +356,9 @@ jobs:
       - name: End to end
         run: tests/container/run.sh e2e.py
 
+      - name: Network
+        run: tests/container/run.sh network.py
+
   # 9. The playbook against two disposable machines
   provision:
     name: Ansible playbook (containers)
