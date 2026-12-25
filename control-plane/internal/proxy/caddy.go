@@ -64,19 +64,35 @@ func (c *Caddy) Sync(ctx context.Context, wanted func(context.Context) ([]Route,
 	for _, route := range routes {
 		next = append(next, appRoute(route))
 	}
-	for _, route := range current {
-		if m, ok := route.(map[string]interface{}); ok {
-			if id, _ := m["@id"].(string); strings.HasPrefix(id, routePrefix) {
-				continue
-			}
+	next = append(next, withoutApps(current)...)
+	changed := len(current) != len(next) || (len(next) > 0 && !reflect.DeepEqual(current, next))
+	server["routes"] = next
+	// An earlier version could put the routes in another server, and Caddy refuses a configuration with the same ID twice.
+	servers := ensureMap(ensureMap(ensureMap(cfg, "apps"), "http"), "servers")
+	for _, value := range servers {
+		other, _ := value.(map[string]interface{})
+		found, _ := other["routes"].([]interface{})
+		if kept := withoutApps(found); len(kept) != len(found) && !sameMap(other, server) {
+			other["routes"], changed = kept, true
 		}
-		next = append(next, route)
 	}
-	if len(current) == len(next) && (len(next) == 0 || reflect.DeepEqual(current, next)) {
+	if !changed {
 		return nil
 	}
-	server["routes"] = next
 	return c.putConfig(ctx, cfg)
+}
+
+// withoutApps leaves out the routes that Forge created.
+func withoutApps(routes []interface{}) []interface{} {
+	return slices.DeleteFunc(slices.Clone(routes), func(route interface{}) bool {
+		m, _ := route.(map[string]interface{})
+		id, _ := m["@id"].(string)
+		return strings.HasPrefix(id, routePrefix)
+	})
+}
+
+func sameMap(a map[string]interface{}, b map[string]interface{}) bool {
+	return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
 }
 
 func appRoute(route Route) map[string]interface{} {

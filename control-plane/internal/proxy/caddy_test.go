@@ -103,3 +103,28 @@ func TestRoutesGoToTheServerForHTTPS(t *testing.T) {
 		}
 	}
 }
+
+func TestSyncRemovesRoutesFromTheWrongServer(t *testing.T) {
+	config := `{"apps":{"http":{"servers":{"srv0":{"listen":[":3000"],"routes":[{"@id":"forge-app"},{"handle":[]}]},"srv1":{"listen":[":443"]}}}}}`
+	loads := 0
+	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			body, _ := io.ReadAll(r.Body)
+			config, loads = string(body), loads+1
+			return
+		}
+		_, _ = io.WriteString(w, config)
+	}))
+	defer admin.Close()
+	client := NewCaddy(admin.URL)
+	for range 2 {
+		if err := client.Sync(context.Background(), func(context.Context) ([]Route, error) {
+			return []Route{{App: "app", Hosts: []string{"app.test"}, Dial: "192.0.2.1:20000"}}, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if strings.Count(config, `"forge-app"`) != 1 || !strings.Contains(config, `"srv0":{"listen":[":3000"],"routes":[{"handle":[]}]}`) || loads != 1 {
+		t.Fatalf("%d loads, last one %s", loads, config)
+	}
+}
