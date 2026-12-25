@@ -63,28 +63,29 @@ A copy is useless without `vault_forge_master_key`, which decrypts the app secre
 
 ## Data of apps
 
-The [persistent data](runtime-model.md#persistent-data) of an app is on one worker, in `/var/lib/forge-data/APP/NUMBER`. `forge data APP` shows both. The backup above does not include it.
+The [persistent data](runtime-model.md#persistent-data) of an app is on one worker, in `/var/lib/forge-data/APP/NUMBER`. `forge data APP` shows both. The backup of the database does not include it.
 
 Do not run other tools as root inside these directories, not even `cp` or `sqlite3`. The app can leave links there that lead to any file of the worker.
 
-**Back up:** stop the app and run this on its worker, then retry the app. To back up without a stop, let the app itself write a copy to somewhere else.
+**Backups:** `forge-data-backup.timer` archives every app on the worker each day in `/var/backups/forge-data/APP/NUMBER-DATE.tar.gz`. To do it now, run `sudo systemctl start forge-data-backup`.
 
-```sh
-sudo tar --numeric-owner -C /var/lib/forge-data -czf APP.tar.gz APP/NUMBER
-```
+- A running app is paused while its files are copied: about 0.3 seconds for 200 MiB in `tests/container/data_backup.py`. The copy looks like the disk after a power cut, which SQLite and other databases recover from by themselves.
+- An app that would need a pause of more than 5 seconds gets no backup, and the alert `ForgeDataBackupFailing` fires. Stop such an app before you run the job, or allow longer pauses with `FORGE_DATA_BACKUP_PAUSE` in `systemctl edit forge-data-backup.service`. Pauses of more than about 10 seconds can fail its health checks.
+- Archives are kept for 7 days (`FORGE_DATA_BACKUP_DAYS`), and the newest one of each directory always.
+- **They are on the worker itself**, so they do not help when the machine is lost. Send them elsewhere with an `ExecStartPost=` as for the database.
 
 **Restore:** stop the app, then replace the whole directory and retry the app:
 
 ```sh
 sudo mv /var/lib/forge-data/APP/NUMBER /var/lib/forge-data/APP/NUMBER.replaced
-sudo tar --numeric-owner -C /var/lib/forge-data -xzf APP.tar.gz
+sudo tar --numeric-owner -C /var/lib/forge-data -xzf /var/backups/forge-data/APP/NUMBER-DATE.tar.gz
 ```
 
 **When the worker is gone:** remove it from the registry, stop the waiting deployment, run `forge data forget APP` and deploy again. The app starts with empty data on another worker. To bring back a backup, stop the app, look up its new number with `forge data APP`, and put the old directory in the place of the new one on that worker. `OWNER` is 2,000,000,000 plus the new number:
 
 ```sh
 sudo install -d -m 0700 /root/restore
-sudo tar --numeric-owner -C /root/restore -xzf APP.tar.gz
+sudo tar --numeric-owner -C /root/restore -xzf NUMBER-DATE.tar.gz
 sudo chown -hR OWNER:OWNER /root/restore/APP/OLD_NUMBER
 sudo mv /var/lib/forge-data/APP/NEW_NUMBER /var/lib/forge-data/APP/NEW_NUMBER.replaced
 sudo mv /root/restore/APP/OLD_NUMBER /var/lib/forge-data/APP/NEW_NUMBER

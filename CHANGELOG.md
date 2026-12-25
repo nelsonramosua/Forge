@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- A daily backup of the persistent data of apps on each worker, with the alert `ForgeDataBackupFailing`.
+
 ## v3.0.0
 
 Every app and build now has a network of its own, and apps can keep data. To upgrade from v2.0.0, follow "Upgrade" in `docs/operations.md`; the playbook prepares the workers.

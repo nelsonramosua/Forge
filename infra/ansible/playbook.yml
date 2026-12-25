@@ -556,6 +556,7 @@
       loop:
         - { path: /var/lib/forge-agent }
         - { path: /etc/forge, owner: root, group: root, mode: "0750" }
+        - { path: /var/backups/forge-data, owner: root, group: root, mode: "0700" }
 
     - name: Install Go toolchain
       ansible.builtin.include_tasks: tasks/install-go.yml
@@ -613,6 +614,18 @@
         mode: "0644"
       notify: Restart forge-exporter
 
+    - name: Install the backup job for the data of apps
+      ansible.builtin.copy:
+        src: "{{ item.name }}"
+        dest: "{{ item.dir }}/{{ item.name }}"
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - { name: forge-data-backup, dir: /usr/local/bin, mode: "0755" }
+        - { name: forge-data-backup.service, dir: /etc/systemd/system, mode: "0644" }
+        - { name: forge-data-backup.timer, dir: /etc/systemd/system, mode: "0644" }
+
     - name: Enable worker services
       ansible.builtin.systemd:
         name: "{{ item }}"
@@ -623,6 +636,7 @@
         - forge-launcher
         - forge-agent
         - forge-exporter
+        - forge-data-backup.timer
 
   # Handlers run in this order.
   handlers:

@@ -111,7 +111,7 @@ if ! provision --diff; then exit 1; fi
 echo "PASS  both plays finish"
 
 check "control-plane services run" on "${CONTROL}" 'systemctl is-active forge-control-plane caddy prometheus prometheus-alertmanager grafana-server forge-backup.timer'
-check "worker services run" on "${WORKER}" 'systemctl is-active forge-launcher forge-agent forge-exporter'
+check "worker services run" on "${WORKER}" 'systemctl is-active forge-launcher forge-agent forge-exporter forge-data-backup.timer'
 check "the worker is online" on "${CONTROL}" 'for _ in $(seq 20); do curl -fsS http://127.0.0.1:8080/metrics | grep -qx "forge_agents_online 1" && exit; sleep 1; done; exit 1'
 check "Prometheus reaches every target" on "${CONTROL}" 'for _ in $(seq 40); do curl -fsS "http://127.0.0.1:9090/api/v1/query?query=sum(up)" | grep -q "\"2\"" && exit; sleep 1; done; exit 1'
 check "alert rules are loaded" on "${CONTROL}" 'curl -fsS http://127.0.0.1:9090/api/v1/rules | grep -q ForgeAppsDown'
@@ -122,6 +122,7 @@ check "the Cloudflare module is in Caddy" on "${CONTROL}" 'caddy list-modules | 
 check "Caddy has the Cloudflare token" on "${CONTROL}" "tr '\\0' '\\n' </proc/\$(systemctl show -p MainPID --value caddy)/environ | grep -q ${TOKEN}"
 check "systemd and the journal do not show it" on "${CONTROL}" "[ \"\$({ systemctl show caddy; journalctl --no-pager; } | grep -c ${TOKEN})\" = 0 ]"
 check "the control plane has a memory limit" on "${CONTROL}" '[ "$(systemctl show -p MemoryMax --value forge-control-plane)" = 536870912 ]'
+check "the data of apps can be backed up" on "${WORKER}" 'systemctl start forge-data-backup && curl -fsS http://127.0.0.1:9108/metrics | grep -qx "forge_data_backup_failed 0"'
 check "apps can have networks of their own" on "${WORKER}" 'nft list map inet forge ports; [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ]; [ -s /etc/sysctl.d/60-forge.conf ]; ss -Hlnu | grep -q 198.18.0.1:53'
 check "the source is private and has no local files" on "${WORKER}" '[ "$(stat -c %a /opt/forge-src)" = 700 ]; [ ! -e /opt/forge-src/infra/ansible/group_vars/all/test.local.yml ]; ! ls /tmp/forge-src*'
 check "the source archive is gone" test -z "$(ls "${TMPDIR}")"

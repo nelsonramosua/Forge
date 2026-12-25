@@ -467,6 +467,7 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_AGENT_POLL_SECONDS` | — | `2` | Agent: pause between two requests for work |
 | `FORGE_METRICS_SOCKET` | — | `/tmp/forge-agent-metrics.sock` | Agent: Unix socket for worker metrics |
 | `FORGE_EXPORTER_ADDR` | — | `:9108` | Exporter listen address |
+| `FORGE_DATA_BACKUP_METRICS` | — | `/var/lib/forge-data-backup/metrics` | Exporter: result of the last backup of app data |
 | `FORGE_AGENT_METRICS_SOCKET` | — | `/tmp/forge-agent-metrics.sock` | Exporter source Unix socket |
 
 ---

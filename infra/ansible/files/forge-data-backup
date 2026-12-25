@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# Archives the persistent data of every app on this worker. An app is paused while its data is copied, so the copy looks like the disk after a power cut, which SQLite and other databases recover from. The files belong to hostile code: only tar touches them, with the UID of the app and without any privilege. With --thaw it only ends pauses that an interrupted run left behind.
+set -euo pipefail
+umask 077
+
+ROOT="${FORGE_DATA_ROOT:-/var/lib/forge-data}"
+DIR="${FORGE_DATA_BACKUP_DIR:-/var/backups/forge-data}"
+METRICS="${FORGE_DATA_BACKUP_METRICS:-/var/lib/forge-data-backup/metrics}"
+DAYS="${FORGE_DATA_BACKUP_DAYS:-7}"
+# Longer pauses would make health checks fail.
+PAUSE="${FORGE_DATA_BACKUP_PAUSE:-5}"
+UID_BASE=2000000000
+# The archive in progress. Its name does not match the pattern of finished ones.
+NEW="${DIR}/new.tar"
+
+group="$(systemctl show -p ControlGroup --value forge-launcher)"
+frozen=()
+
+log() { echo "forge-data-backup: $*" >&2; }
+
+thaw() {
+  local cgroup
+  for cgroup in "${frozen[@]}"; do
+    echo 0 2>/dev/null >"${cgroup}/cgroup.freeze" || true
+  done
+  frozen=()
+}
+
+# Lists the cgroups that hold a process of this UID.
+cgroups_of() {
+  local cgroup pid
+  [[ -n "${group}" ]] || return 0
+  for cgroup in "/sys/fs/cgroup${group}"/app-*; do
+    while read -r pid; do
+      if [[ "$(stat -c %u "/proc/${pid}" 2>/dev/null)" == "$1" ]]; then
+        echo "${cgroup}"
+        break
+      fi
+    done < <(cat "${cgroup}/cgroup.procs" 2>/dev/null)
+  done
+}
+
+# Pauses every version of the app that runs. A cgroup that disappears meanwhile needs no pause.
+freeze() {
+  local cgroup
+  for cgroup in "$@"; do
+    frozen+=("${cgroup}")
+    echo 1 2>/dev/null >"${cgroup}/cgroup.freeze" || true
+  done
+  for cgroup in "$@"; do
+    for _ in $(seq 100); do
+      if [[ ! -e "${cgroup}/cgroup.events" ]] || grep -qx 'frozen 1' "${cgroup}/cgroup.events" 2>/dev/null; then continue 2; fi
+      sleep 0.01
+    done
+    log "cannot pause ${cgroup}"
+    return 1
+  done
+}
+
+# Writes the current directory to standard output. Arguments: UID, name in the archive, seconds, largest size in KiB.
+archive() (
+  ulimit -f "$4"
+  exec timeout "$3" setpriv --reuid="$1" --regid="$1" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
+    tar --create --file=- --numeric-owner --one-file-system --sparse --transform="flags=rh;s,^\.,$2," .
+)
+
+# Arguments: app, number.
+backup() {
+  local name="$1/$2" uid=$((UID_BASE + $2)) limit file cgroups again start pause=0
+  cd "${ROOT}/${name}" || return 1
+  if [[ "$(stat -c %u .)" != "${uid}" ]]; then
+    log "${name} does not belong to UID ${uid}"
+    return 1
+  fi
+  # The archive exists twice for a moment, and the disk must not fill up.
+  limit=$(($(df --output=avail -k "${DIR}" | tail -n 1) * 2 / 5))
+  # Reads everything once while the app runs, so that the pause does not wait for the disk.
+  archive "${uid}" "${name}" 600 unlimited 2>/dev/null | cat >/dev/null || true
+  for _ in 1 2 3; do
+    mapfile -t cgroups < <(cgroups_of "${uid}")
+    if ((${#cgroups[@]} == 0)); then
+      archive "${uid}" "${name}" 3600 "${limit}" >"${NEW}" || return 1
+    else
+      start="${EPOCHREALTIME/[^0-9]/}"
+      freeze "${cgroups[@]}" || return 1
+      if ! archive "${uid}" "${name}" "${PAUSE}" "${limit}" >"${NEW}"; then
+        thaw
+        log "${name} could not be copied in ${PAUSE} s with $((limit / 1024)) MiB of space; see docs/operations.md"
+        return 1
+      fi
+    fi
+    # A version that started meanwhile was not paused.
+    mapfile -t again < <(cgroups_of "${uid}")
+    thaw
+    if ((${#cgroups[@]} > 0)); then pause=$(((${EPOCHREALTIME/[^0-9]/} - start) / 1000)); fi
+    if [[ "${cgroups[*]}" == "${again[*]}" ]]; then
+      file="${DIR}/${name}-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+      nice gzip -f "${NEW}" && sync "${NEW}.gz" && mkdir -p "${DIR}/$1" && mv "${NEW}.gz" "${file}" || return 1
+      log "wrote ${file}; the app was paused for ${pause} ms"
+      return 0
+    fi
+  done
+  log "${name} kept starting and stopping"
+  return 1
+}
+
+# Removes old archives, but never the newest of a volume: the data itself may be gone.
+prune() {
+  local newest="" file
+  while read -r file; do
+    if [[ "${file%-*}" == "${newest%-*}" && -n "$(find "${file}" -mtime "+${DAYS}")" ]]; then rm -f "${file}"; fi
+    newest="${file}"
+  done < <(find "${DIR}" -mindepth 2 -maxdepth 2 -name '*-*.tar.gz' | sort -r)
+}
+
+if [[ "${1:-}" == "--thaw" ]]; then
+  for cgroup in "/sys/fs/cgroup${group}"/app-*; do
+    if [[ -n "${group}" && "$(cat "${cgroup}/cgroup.freeze" 2>/dev/null)" == 1 ]]; then frozen+=("${cgroup}"); fi
+  done
+  thaw
+  exit 0
+fi
+
+trap 'thaw; rm -f "${NEW}" "${NEW}.gz"' EXIT
+trap 'exit 1' INT TERM
+failed=0
+for path in "${ROOT}"/*/*; do
+  number="${path##*/}"
+  app="${path%/*}"
+  if [[ ! "${number}" =~ ^[1-9][0-9]{0,8}$ || ! -d "${path}" || -L "${path}" ]]; then continue; fi
+  if ! backup "${app##*/}" "${number}"; then
+    failed=$((failed + 1))
+    log "no backup of ${path}"
+  fi
+  thaw
+  cd /
+  rm -f "${NEW}" "${NEW}.gz"
+done
+prune
+umask 022
+printf 'forge_data_backup_timestamp_seconds %s\nforge_data_backup_failed %s\n' "$(date +%s)" "${failed}" >"${METRICS}.new"
+mv "${METRICS}.new" "${METRICS}"
+((failed == 0))

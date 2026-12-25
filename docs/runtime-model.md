@@ -53,7 +53,8 @@ With `data: true` in `forge.yaml`, an app gets a directory that outlives its dep
 - **Two versions can use it at once.** During an update the old version runs until the new one is healthy. SQLite in WAL mode handles this. An app that needs its files for itself must take a lock and wait, or be stopped before each update.
 - **A rollback does not undo changes to the data.** The older version finds what the newer one wrote.
 - **Builds cannot see it.** Change the schema of a database when the app starts, not in a build command.
-- **Forge never deletes it**, limits its size or backs it up. A full disk affects every app on the worker. See [Data of apps](operations.md#data-of-apps).
+- **Forge never deletes it** and does not limit its size. A full disk affects every app on the worker.
+- **It is backed up every day** on the same worker. A running app is paused for a moment, usually well below a second. See [Data of apps](operations.md#data-of-apps).
 
 ## Ports
 

@@ -25,6 +25,7 @@ func main() {
 
 	addr := env("FORGE_EXPORTER_ADDR", ":9108")
 	socket := env("FORGE_AGENT_METRICS_SOCKET", "/tmp/forge-agent-metrics.sock")
+	backups := env("FORGE_DATA_BACKUP_METRICS", "/var/lib/forge-data-backup/metrics")
 	mux := http.NewServeMux()
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
 		body, err := scrapeUnixMetrics(r.Context(), socket)
@@ -34,6 +35,10 @@ func main() {
 		}
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 		_, _ = w.Write(body)
+		// Written by the backup job. It is missing until the job has run once.
+		if extra, err := os.ReadFile(backups); err == nil { // #nosec G304 G703 -- a path from the settings of this service.
+			_, _ = w.Write(extra)
+		}
 	})
 	log.Printf("forge exporter listening on %s and scraping %s", addr, socket)
 	server := &http.Server{

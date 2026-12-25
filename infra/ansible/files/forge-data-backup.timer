@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up the persistent data of the apps every day
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

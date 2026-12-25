@@ -62,3 +62,12 @@ groups:
         annotations:
           summary: The Forge database has no recent backup.
           description: The daily job forge-backup.service has not finished for more than 36 hours.
+
+      - alert: ForgeDataBackupFailing
+        expr: forge_data_backup_failed > 0 or time() - forge_data_backup_timestamp_seconds > 36 * 3600
+        for: 1h
+        labels:
+          severity: ticket
+        annotations:
+          summary: Persistent data on {{ $labels.instance }} has no recent backup.
+          description: The daily job forge-data-backup.service failed for at least one app or has not finished for more than 36 hours. Its journal says why.
