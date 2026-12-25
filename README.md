@@ -20,7 +20,7 @@ A real run, recorded with `scripts/record-demo.sh`. A local repository stands in
    - Starts the application process.
    - Runs health checks to confirm it is live.
    - Updates the reverse proxy so traffic reaches it at `your-app.yourdomain.com`.
-4. Logs stream in real time. If the health checks fail, Forge marks the deployment failed, stops what is left of it and tries again up to three times. An app that has run for 10 minutes gets its retries back. The previous version keeps serving until the new one is healthy.
+4. Logs stream in real time. If the health checks fail, Forge marks the deployment failed, stops what is left of it and tries again up to three times. An app that has run for an hour gets its retries back. The previous version keeps serving until the new one is healthy.
 
 Forge also exposes a public status page at `/`, a public aggregate status endpoint at `/api/v1/status`, and a reserved `admin` subdomain for the bundled admin console example in `examples/forge-admin`.
 
@@ -198,7 +198,7 @@ deployments row: status=pending
     ▼ app is live at https://{app}.{base-domain}
 ```
 
-If the health checks fail or the app exits before it is live, the agent stops what is left and reports `failed`; the previous deployment keeps its route. If a live app exits, the launcher starts it again in the same place after 1, 2, 4, 8 and 16 seconds, without a new build. An app that does not recover fails after three failed probes in a row, and the control plane then builds and starts it again.
+If the health checks fail or the app exits before it is live, the agent stops what is left and reports `failed`; the previous deployment keeps its route. If a live app exits, the launcher starts it again in the same place after 1, 2, 4 and 8 seconds, without a new build. An app that does not recover fails after three failed probes in a row, and the control plane then builds and starts it again.
 
 A stop, also of the old version after an update, sends `SIGTERM` to every process of the app and kills what is left after 10 seconds, so open requests can finish.
 

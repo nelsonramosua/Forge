@@ -7,7 +7,7 @@
 - A daily backup of the persistent data of apps on each worker, with the alert `ForgeDataBackupFailing`.
 - `forge domains` and the API lead additional domains to an app, with their own certificates.
 - The admin console shows the domains of an app and where its data is.
-- An app gets `SIGTERM` and 10 seconds before it is killed, so an update no longer cuts off open requests. This also applies when the launcher restarts.
+- An app gets `SIGTERM` and 10 seconds before it is killed, so an update no longer cuts off open requests if the app finishes them after the signal. This also applies when the launcher restarts.
 - An app that crashes is started again within seconds instead of being built again. The alert `ForgeAppsRestarting` fires when that happens often.
 - The alert `ForgeWorkerDiskFull`. A worker with less than 5 percent of free disk space refuses builds.
 

@@ -26,8 +26,8 @@ const (
 	maxFailedProbes   = 3
 	stopRetryInterval = 30 * time.Second
 	maxRetryAttempts  = 3
-	// An app that runs this long gets its retries back.
-	stableAfter         = 10 * time.Minute
+	// An app that runs this long gets its retries back. It has to be longer than an app can keep crashing before the launcher gives up, which is five runs of less than 10 minutes.
+	stableAfter         = time.Hour
 	maxConcurrentProbes = 16
 	portProbeTimeout    = 200 * time.Millisecond
 	taskEventRetention  = 30 * 24 * time.Hour

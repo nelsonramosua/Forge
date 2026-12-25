@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-/// Attempts before the launcher gives up. The control plane then notices that the app is down, and builds it again.
-const MAX: u32 = 5;
+/// Attempts before the launcher gives up. The control plane then notices that the app is down, and builds it again. One more would wait 16 seconds, in which the control plane can already fail the app.
+const MAX: u32 = 4;
 /// An app that ran this long gets all attempts back.
 const STABLE: Duration = Duration::from_secs(600);
 
@@ -34,8 +34,8 @@ mod tests {
     #[test]
     fn waits_longer_each_time_and_gives_up() {
         let mut restarts = Restarts::default();
-        let delays: Vec<_> = (0..7).map(|_| restarts.next(Duration::ZERO).map(|delay| delay.as_secs())).collect();
-        assert_eq!(delays, [Some(1), Some(2), Some(4), Some(8), Some(16), None, None]);
+        let delays: Vec<_> = (0..6).map(|_| restarts.next(Duration::ZERO).map(|delay| delay.as_secs())).collect();
+        assert_eq!(delays, [Some(1), Some(2), Some(4), Some(8), None, None]);
     }
 
     #[test]

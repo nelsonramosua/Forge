@@ -1,5 +1,6 @@
 """Checks that an app may finish its work before it stops, and that one that crashes is started again on the spot."""
 
+import os
 import sys
 import threading
 import time
@@ -71,6 +72,24 @@ def crash(deployment):
     return time.time() - begin if wait_until(lambda: http(port(deployment), timeout=1), 25) else None
 
 
+def holds(deployment, text):
+    """Tells whether any process of a deployment has a text in its memory."""
+    for pid in uid_processes(deployment):
+        with open("/proc/%s/maps" % pid) as maps, open("/proc/%s/mem" % pid, "rb") as memory:
+            for line in maps:
+                area, mode = line.split()[:2]
+                if "r" not in mode or "[v" in line:
+                    continue
+                start, end = (int(value, 16) for value in area.split("-"))
+                memory.seek(start)
+                try:
+                    if text.encode() in memory.read(end - start):
+                        return True
+                except OSError:
+                    pass
+    return False
+
+
 report = Report()
 control = harness.ControlPlane()
 for name in ("alpha", "beta"):
@@ -114,9 +133,29 @@ time.sleep(3)
 report.check("and does not come back", not uid_processes(2))
 
 deploy("beta", 6)
-times = [crash(6) for _ in range(6)]
-report.check("an app that keeps crashing waits longer each time and is given up", None not in times[:5] and times[4] > times[0] + 5 and times[5] is None, " ".join("%.0f" % t if t else "-" for t in times))
+times = [crash(6) for _ in range(5)]
+report.check("an app that keeps crashing waits longer each time and is given up", None not in times[:4] and times[3] > times[0] + 4 and times[4] is None, " ".join("%.0f" % t if t else "-" for t in times))
 report.check("and the log says so", any("not started again" in message for _, message in control.events))
+
+# PID 1 starts as a copy of the launcher, which knows the secrets of every app.
+secret = "FAKE-" + os.urandom(16).hex()
+deploy("beta", 8, env={"TOKEN": secret})
+deploy("alpha", 9)
+report.check("no process of an app holds the secret of another one", holds(8, secret) and uid_processes(9) and not holds(9, secret))
+
+# A process that cannot die, because it writes to a frozen filesystem.
+sh("truncate -s 64M /disk.img && mkfs.ext4 -q /disk.img && mkdir -p /var/lib/forge-data/alpha && systemctl stop forge-agent forge-launcher && mount -o loop /disk.img /var/lib/forge-data/alpha && systemctl start forge-launcher forge-agent", check=True)
+control.run("build", "alpha", 10, volume=77, new_volume=True)
+control.run("run", "alpha", 10, volume=77, new_volume=True, run_command="while :; do echo x > $DATA_DIR/file; sleep 0.1; done & exec python3 app.py")
+sh("fsfreeze -f /var/lib/forge-data/alpha", check=True)
+try:
+    time.sleep(1)
+    stuck = control.wait(control.submit("run", "alpha", 10, action="stop", run_command=""), 30).get("status")
+finally:
+    sh("fsfreeze -u /var/lib/forge-data/alpha", check=True)
+time.sleep(4)
+report.check("an app does not come back when its stop fails", stuck == "failed" and not sh("pgrep -u 2000000077"), stuck)
+sh("systemctl stop forge-agent forge-launcher; umount /var/lib/forge-data/alpha; systemctl start forge-launcher forge-agent")
 
 deploy("alpha", 7)
 answer, took = during_request(7, 3, lambda: sh("systemctl restart forge-launcher", check=True))

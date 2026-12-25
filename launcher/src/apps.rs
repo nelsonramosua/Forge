@@ -127,6 +127,12 @@ impl App {
         }
     }
 
+    /// From now on the app stays down, also if a stop fails and the app ends only later.
+    fn forget_restarts(&mut self) {
+        self.restarts = None;
+        self.restart_at = None;
+    }
+
     /// Decides when an app that ended starts again, and tells its log.
     fn plan_restart(&mut self, reason: &str) {
         let Some(restarts) = &mut self.restarts else { return };
@@ -386,6 +392,7 @@ impl Apps {
     /// Asks a running app to end and removes its tree afterwards. Builds have nothing to finish and are killed.
     fn finish(&mut self, target: Target, client: OwnedFd) {
         if let Some(app) = self.apps.get_mut(&target.deployment).filter(|app| app.target == target && app.deadline.is_none()) {
+            app.forget_restarts();
             app.reap(WaitPidFlag::WNOHANG);
             if app.exit_code.is_none() {
                 app.child.terminate();
@@ -412,6 +419,7 @@ impl Apps {
         if app.target != *target {
             return Err("deployment belongs to another app".into());
         }
+        app.forget_restarts();
         // Read before the kill removes the cgroup; the status of a process that is killed here does not matter.
         app.reap(WaitPidFlag::WNOHANG);
         app.cgroup.kill()?;
