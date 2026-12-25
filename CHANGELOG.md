@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## v3.1.0
+
+Apps end cleanly, come back quickly after a crash and can have their own domains. This release also fixes a gap in the separation of apps, so upgrade all workers. Follow "Upgrade" in `docs/operations.md`; the apps of a worker stop while it is upgraded.
 
 ### Added
 
