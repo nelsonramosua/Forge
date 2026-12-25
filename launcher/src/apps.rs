@@ -18,6 +18,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const APP_PIDS: u32 = 512;
+/// Time between two checks of the network rules.
+const NETWORK_CHECK: Duration = Duration::from_secs(5);
 /// Compilers and package managers start far more processes and threads than an app.
 const BUILD_PIDS: u32 = 2048;
 
@@ -53,6 +55,7 @@ pub struct Apps {
     /// Unfinished tree operations, at most one per deployment.
     jobs: BTreeMap<u32, Job>,
     sequence: u64,
+    network_checked: Instant,
 }
 
 /// A descriptor the main loop has to watch for an app.
@@ -118,6 +121,7 @@ impl Apps {
             apps: BTreeMap::new(),
             jobs: BTreeMap::new(),
             sequence: 0,
+            network_checked: Instant::now(),
         }
     }
 
@@ -320,10 +324,24 @@ impl Apps {
         }
     }
 
-    /// Returns the time until the next build has to be killed.
-    pub fn next_timeout(&self) -> Option<Duration> {
+    /// Checks from time to time that the network rules still exist.
+    pub fn check_network(&mut self) {
+        if self.network_checked.elapsed() < NETWORK_CHECK {
+            return;
+        }
+        self.network_checked = Instant::now();
+        match self.networks.restore(self.apps.values().map(|app| &app.network)) {
+            Ok(false) => {}
+            Ok(true) => log!("the network rules were gone and have been restored; something else on this worker removed them"),
+            Err(error) => log!("cannot check the network rules: {error}"),
+        }
+    }
+
+    /// Returns the time until the next build has to be killed or the network has to be checked.
+    pub fn next_timeout(&self) -> Duration {
         let deadlines = self.apps.values().filter(|app| app.exit_code.is_none()).filter_map(|app| app.deadline);
-        deadlines.min().map(|deadline| deadline.saturating_duration_since(Instant::now()))
+        let next = self.network_checked + NETWORK_CHECK;
+        deadlines.min().map_or(next, |deadline| deadline.min(next)).saturating_duration_since(Instant::now())
     }
 
     /// Kills the builds that ran out of time.

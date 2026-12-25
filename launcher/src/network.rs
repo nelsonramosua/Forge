@@ -57,6 +57,9 @@ table inet forge {
 }
 "#;
 
+/// Checked to find out whether the rules still exist: one leads visitors to the apps, the other separates them.
+const CHAINS: [&str; 2] = ["incoming", "through_worker"];
+
 /// Hands out the networks of the apps.
 pub struct Networks {
     last: u16,
@@ -116,6 +119,19 @@ impl Networks {
         run("ip", &["-batch", "-"], &setup)?;
         run("nft", &["-f", "-"], RULES)?;
         Ok(Self { last: FIRST - 1 })
+    }
+
+    /// Puts the rules back if something else on the worker removed them, for example by reloading its own firewall. Without them apps could reach each other. The rules and the open ports arrive in one transaction.
+    pub fn restore<'a>(&self, apps: impl Iterator<Item = &'a AppNetwork>) -> Result<bool, String> {
+        if CHAINS.iter().all(|chain| run("nft", &["list", "chain", "inet", "forge", chain], "").is_ok()) {
+            return Ok(false);
+        }
+        let ports: String = apps
+            .filter(|app| app.open)
+            .filter_map(|app| app.port.map(|port| format!("add element inet forge ports {{ {port} : {} }}\n", app.address())))
+            .collect();
+        run("nft", &["-f", "-"], &format!("{RULES}{ports}"))?;
+        Ok(true)
     }
 
     /// Reserves a network. Numbers are not reused at once, because the kernel removes interfaces with a delay.

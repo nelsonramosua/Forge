@@ -92,13 +92,12 @@ fn run() -> Result<(), String> {
 
     loop {
         // Rounded up, so that a build has really expired when the wait ends.
-        let timeout = apps
-            .next_timeout()
-            .map_or(PollTimeout::NONE, |left| PollTimeout::try_from(left.as_millis() + 1).unwrap_or(PollTimeout::MAX));
+        let timeout = PollTimeout::try_from(apps.next_timeout().as_millis() + 1).unwrap_or(PollTimeout::MAX);
         if wait(&mut apps, Some((&listener, &signals)), timeout, agent.uid)? {
             break;
         }
         apps.expire();
+        apps.check_network();
     }
 
     // systemd sent SIGTERM to the whole cgroup, so the apps are already shutting down.

@@ -57,5 +57,5 @@ The launcher gets a seventh capability, `CAP_NET_ADMIN`, and runs `ip` and `nft`
 ## Remaining risks
 - Apps on **different** workers are separated only by the cloud's firewall. On AWS it opens the app ports to the control plane alone, on Oracle to the whole private network, so there an app can call apps on other workers. The launcher cannot block them by number, because databases on the internet use ports in the same range.
 - An app can still call the control plane and other machines in the private network. They require tokens.
-- `nft flush ruleset`, for example by reloading `nftables.service`, removes the table. Apps are then unreachable until the launcher restarts.
+- `nft flush ruleset`, for example by reloading `nftables.service`, removes the table. Apps are then unreachable and no longer separated from each other. The launcher looks for the table every 5 seconds and restores it with the open ports in one step **[M]**.
 - Other firewalls on the worker still apply. Oracle's Ubuntu images reject forwarded traffic by default **[I]**.
