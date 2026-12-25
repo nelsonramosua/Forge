@@ -121,6 +121,7 @@ check "the Cloudflare module is in Caddy" on "${CONTROL}" 'caddy list-modules | 
 check "Caddy has the Cloudflare token" on "${CONTROL}" "tr '\\0' '\\n' </proc/\$(systemctl show -p MainPID --value caddy)/environ | grep -q ${TOKEN}"
 check "systemd and the journal do not show it" on "${CONTROL}" "[ \"\$({ systemctl show caddy; journalctl --no-pager; } | grep -c ${TOKEN})\" = 0 ]"
 check "the control plane has a memory limit" on "${CONTROL}" '[ "$(systemctl show -p MemoryMax --value forge-control-plane)" = 536870912 ]'
+check "apps can have networks of their own" on "${WORKER}" 'nft list map inet forge ports; [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ]; [ -s /etc/sysctl.d/60-forge.conf ]; [ -s /etc/systemd/resolved.conf.d/forge.conf ]'
 check "the source is private and has no local files" on "${WORKER}" '[ "$(stat -c %a /opt/forge-src)" = 700 ]; [ ! -e /opt/forge-src/infra/ansible/group_vars/all/test.local.yml ]; ! ls /tmp/forge-src*'
 check "the source archive is gone" test -z "$(ls "${TMPDIR}")"
 
