@@ -32,7 +32,7 @@ pub struct Trees {
     root: PathBuf,
 }
 
-type Links = HashMap<(u64, u64), (u64, u64)>;
+type Links = HashMap<(u64, u64), (libc::nlink_t, libc::nlink_t)>;
 
 impl Trees {
     /// Opens the root and refuses it when anyone but root could swap a parent directory.

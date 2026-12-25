@@ -42,7 +42,7 @@ Builds and apps now run in isolation, and v1.0.0 has security problems that this
 
 ### Known limits
 
-- Tested in x86-64 containers, including the complete playbook, but not on real AWS or OCI machines. On arm64 only the build is checked, not a deployment.
+- Tested in x86-64 containers, including the complete playbook, but not on real AWS or OCI machines. On arm64, the isolation, lifecycle and end-to-end tests run, but not the playbook.
 - Apps on the same worker share its network and can reach each other's ports.
 
 ## v1.0.0
