@@ -90,6 +90,12 @@ jobs:
             agent/src/forge_agent.c \
             agent/src/json_parser.c
 
+      - name: Unit tests of the JSON parser
+        run: make test-agent
+
+      - name: Fuzz the JSON and response parsers
+        run: make fuzz-agent FUZZ_SECONDS=30
+
   # 3. Rust: format, lint, test
   rust:
     name: Rust (fmt - clippy - test)

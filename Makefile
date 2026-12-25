@@ -4,7 +4,7 @@ CARGO ?= cargo
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
 PREFIX ?= /usr/local
 
-.PHONY: all build build-control-plane build-worker test clean run-control-plane install install-control-plane install-worker
+.PHONY: all test-agent fuzz-agent build build-control-plane build-worker test clean run-control-plane install install-control-plane install-worker
 
 all: build
 
@@ -34,7 +34,21 @@ bin/forge-launcher: launcher/Cargo.toml launcher/Cargo.lock $(wildcard launcher/
 	$(CARGO) build --release --locked --manifest-path launcher/Cargo.toml
 	install -m 0755 launcher/target/release/forge-launcher $@
 
-test: build
+test-agent:
+	mkdir -p bin
+	$(CC) $(CFLAGS) -fsanitize=address,undefined -fno-sanitize-recover=undefined -o bin/json-test tests/agent/json_test.c agent/src/json_parser.c
+	./bin/json-test
+
+# Needs clang. New inputs stay in bin/, only tests/agent/corpus is committed.
+FUZZ_SECONDS ?= 60
+fuzz-agent:
+	for target in task response; do \
+		mkdir -p bin/corpus-$$target && \
+		clang -std=c11 -g -O1 -pthread -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=undefined -o bin/fuzz-$$target tests/agent/fuzz_$$target.c agent/src/json_parser.c && \
+		./bin/fuzz-$$target -max_total_time=$(FUZZ_SECONDS) -max_len=4096 -dict=tests/agent/json.dict -artifact_prefix=bin/ bin/corpus-$$target tests/agent/corpus/$$target || exit 1; \
+	done
+
+test: build test-agent
 	$(GO) test ./...
 	$(CARGO) test --locked --manifest-path launcher/Cargo.toml
 

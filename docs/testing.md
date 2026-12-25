@@ -24,6 +24,13 @@ Test the admin console:
 python3 -m unittest discover tests/console
 ```
 
+Test the C parser of the agent. The fuzzer needs clang and runs each target for a minute; `FUZZ_SECONDS` changes that:
+
+```sh
+make test-agent
+make fuzz-agent
+```
+
 Run the local end-to-end harness:
 
 ```sh
