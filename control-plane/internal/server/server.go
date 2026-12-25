@@ -479,6 +479,14 @@ func (s *Server) handleListApps(w http.ResponseWriter, r *http.Request) {
 			view.ActiveDeploymentID = activeDeployment.ID
 			view.ActiveStatus = activeDeployment.Status
 		}
+		data, found, err := s.store.AppData(r.Context(), deployment.AppName)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err)
+			return
+		}
+		if found {
+			view.DataWorker, view.DataDirectory = data.AgentID, dataDirectory(deployment.AppName, data)
+		}
 		applyDeploymentHealth(&view, healthByID[deployment.ID])
 		views = append(views, view)
 	}
@@ -2048,6 +2056,8 @@ type deploymentView struct {
 	TargetPort         int        `json:"target_port"`
 	ActiveDeploymentID int64      `json:"active_deployment_id,omitempty"`
 	ActiveStatus       string     `json:"active_status,omitempty"`
+	DataWorker         string     `json:"data_worker,omitempty"`
+	DataDirectory      string     `json:"data_directory,omitempty"`
 	HealthStatus       string     `json:"health_status,omitempty"`
 	HealthReason       string     `json:"health_reason,omitempty"`
 	HealthCheckedAt    *time.Time `json:"health_checked_at,omitempty"`

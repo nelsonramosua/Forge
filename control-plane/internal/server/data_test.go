@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -52,6 +53,9 @@ func TestDataBelongsToTheAppAndSurvivesDeployments(t *testing.T) {
 	}
 	w.complete(run.ID, "succeeded")
 	w.status(first, "running")
+	if view := doJSON(w.handler, http.MethodGet, "/api/v1/apps", "", "admin-token").Body.String(); !strings.Contains(view, fmt.Sprintf(`"data_worker":"worker-1","data_directory":"app/%d"`, run.Volume)) {
+		t.Fatalf("the list of apps does not say where the data is: %s", view)
+	}
 
 	w.push()
 	if again := w.take("build"); again.Volume != run.Volume || again.New {

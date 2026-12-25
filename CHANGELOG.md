@@ -5,6 +5,7 @@
 ### Added
 
 - A daily backup of the persistent data of apps on each worker, with the alert `ForgeDataBackupFailing`.
+- The admin console shows where the data of an app is.
 
 ## v3.0.0
 

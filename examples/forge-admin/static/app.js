@@ -255,6 +255,7 @@ function renderSelectedApp() {
     'Latest deployment': app.id,
     'Active deployment': app.active_deployment_id || '-',
     Repo: repoFromURL(app.repo_url),
+    Data: app.data_directory ? `/var/lib/forge-data/${app.data_directory} on ${app.data_worker}` : 'none',
   });
   loadSecrets(app.app_name).catch(showError);
 }

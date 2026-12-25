@@ -105,6 +105,11 @@ func (s *Server) claimAppForSecret(w http.ResponseWriter, r *http.Request, appNa
 	return err == nil
 }
 
+// dataDirectory returns where the data of an app is, relative to the data root of its worker.
+func dataDirectory(app string, data store.AppData) string {
+	return fmt.Sprintf("%s/%d", sanitizeHost(app), data.Volume)
+}
+
 func (s *Server) handleAppData(w http.ResponseWriter, r *http.Request, appName string) {
 	var data store.AppData
 	var err error
@@ -128,8 +133,7 @@ func (s *Server) handleAppData(w http.ResponseWriter, r *http.Request, appName s
 	case err != nil:
 		writeError(w, http.StatusInternalServerError, err)
 	default:
-		// The directory is relative to the data root of the worker.
-		writeJSON(w, http.StatusOK, map[string]interface{}{"app": appName, "worker": data.AgentID, "volume": data.Volume, "directory": fmt.Sprintf("%s/%d", sanitizeHost(appName), data.Volume)})
+		writeJSON(w, http.StatusOK, map[string]interface{}{"app": appName, "worker": data.AgentID, "volume": data.Volume, "directory": dataDirectory(appName, data)})
 	}
 }
 
