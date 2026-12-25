@@ -51,7 +51,7 @@ GitHub
 │                                                       │
 │  ┌────────────────────────────────────────────────┐   │
 │  │  forge-agent  (C11)                            │   │
-│  │  - polls /api/v1/agents/{id}/tasks every 2s    │   │
+│  │  - long-polls /api/v1/agents/{id}/tasks        │   │
 │  │  - streams stdout/stderr back to control plane │   │
 │  │  - health-checks deployed apps                 │   │
 │  │  - asks forge-launcher to build, run and stop  │   │
@@ -90,13 +90,13 @@ GitHub
 The same architecture as a diagram:
 
 ```mermaid
-flowchart LR
+flowchart TB
   github["GitHub<br/>push webhook"]
   users["Internet<br/>HTTPS users"]
 
   subgraph cp["Control-plane host"]
-    caddy["Caddy<br/>TLS and app routes"]
-    server["forge-control-plane (Go)<br/>API, webhooks, scheduler,<br/>health probes, route sync"]
+    caddy["Caddy<br/>TLS and app routes,<br/>Admin API on loopback"]
+    server["forge-control-plane (Go) :8080<br/>API, webhooks, scheduler,<br/>health probes, route sync"]
     db[("SQLite on its own volume<br/>state and encrypted secrets")]
     backup["forge-backup<br/>daily verified copy"]
     obs["Prometheus, Alertmanager,<br/>Grafana"]
@@ -115,11 +115,11 @@ flowchart LR
   github -->|"signed webhook"| caddy
   users --> caddy
   caddy -->|"base domain"| server
-  caddy -->|"app domains, private IP:port"| app
-  server -->|"routes, Admin API :2019"| caddy
+  caddy -->|"app domains"| app
+  server -->|"routes"| caddy
   server <--> db
   db --> backup
-  agent -->|"polls tasks, sends heartbeats,<br/>output and results, :8080"| server
+  agent -->|"tasks, heartbeats,<br/>output, results"| server
   agent -->|"Unix socket"| launcher
   launcher --> build
   launcher --> app
@@ -158,8 +158,8 @@ deployments row: status=pending
     │  create task: type=build, status=pending
     │  deployment -> status=building
     │
-    ▼ agent poll (every 2s)
-    │  claim task (SELECT … FOR UPDATE via SQLite transaction)
+    ▼ agent poll (the request waits up to 25s for work)
+    │  claim task (one SQLite transaction)
     │  forge-launcher prepare: new empty tree
     │  git clone / git fetch + checkout commit SHA
     │  forge-launcher handoff: tree -> app UID, commit SHA recorded
@@ -173,7 +173,7 @@ deployments row: status=pending
     │  deployment -> status=deploying
     │
     ▼ agent poll
-    │  decrypt secrets from vault -> inject as env vars
+    │  control plane decrypts the secrets for this task -> agent injects them as env vars
     │  inject PORT env var (allocated from 20000-39999)
     │  forge-launcher run: check the SHA, then /bin/sh -lc "{run.command}"
     │    in its own UID, cgroup and namespaces
@@ -207,9 +207,9 @@ Manual deployments use the same manifest parsing and scheduling path. `POST /api
 | Package | Responsibility |
 |---|---|
 | `server` | HTTP mux, webhook validation, SSE hub, scheduler loop, task/agent/secret handlers |
-| `store` | SQLite WAL via `modernc.org/sqlite` — all queries use prepared statements |
+| `store` | SQLite WAL via `modernc.org/sqlite` — every value is a bound parameter |
 | `vault` | AES-256-GCM encryption of secrets at rest; AAD binds ciphertext to `app:key` |
-| `proxy` | Caddy Admin API client — fetch current config, splice/remove routes, PUT back |
+| `proxy` | Caddy Admin API client — reads the current config and loads a new one if the routes differ |
 | `forgeyaml` | `gopkg.in/yaml.v3` parser with `KnownFields(true)` + full validation |
 | `config` | Env-var loader; startup fails closed if any required secret is missing |
 
@@ -221,7 +221,7 @@ Every change of state is one SQLite transaction: it updates the deployment, clos
 - An agent asks for work only when it has none. Tasks it had started before a crash therefore fail, and stops go back to its queue, as soon as it is back.
 - Every 30 seconds the control plane probes the running apps and compares the routes in Caddy with its own state. While something is wrong it does so every 5 seconds. The metric `forge_routes_in_sync` is `0` while Caddy cannot be updated.
 
-The scheduler runs as a goroutine on a 2-second ticker. It selects pending deployments, scores online agents by `free_cpu + free_memory_GB`, and assigns the highest-scoring one that meets the resource requirements. The task poll endpoint uses long-polling (25s default) so agents get work within milliseconds of it being created.
+The scheduler runs as a goroutine on a 2-second ticker. It selects pending deployments, scores online agents by `free_cpu + free_memory_GB`, and assigns the highest-scoring one that meets the resource requirements. The task poll endpoint uses long-polling (25s default) and looks for new work every 500 ms, so agents get it quickly.
 
 Agent and admin tokens are compared with `crypto/subtle.ConstantTimeCompare` to prevent timing attacks. GitHub webhook signatures are verified with `crypto/hmac`.
 
@@ -229,7 +229,7 @@ Agent and admin tokens are compared with `crypto/subtle.ConstantTimeCompare` to 
 
 A single-process, poll-driven worker. Key design points:
 
-- **HTTP client**: hand-rolled over raw TCP sockets (`connect_tcp` -> `SO_RCVTIMEO`/`SO_SNDTIMEO` 30s). No libcurl dependency.
+- **HTTP client**: hand-rolled over raw TCP sockets (`connect_tcp`), with a total deadline per request: 30 s, or 60 s when it waits for work. No libcurl dependency.
 - **JSON parser**: custom recursive-descent parser (`json_parser.c/h`) with typed tree (`JSON_OBJECT`, `JSON_ARRAY`, `JSON_STRING`, `JSON_NUMBER`, `JSON_BOOL`, `JSON_NULL`), correct UTF-16 surrogate pair handling, and `json_value_as_string` that returns `false` on truncation.
 - **Task execution**: git is the only program the agent starts. It gets an explicit environment, never the agent's own, inherits no descriptors and only runs before the first build command. `forge-launcher` runs build commands and apps.
 - **Control plane connection**: a thread sends a heartbeat every 5 seconds with the task in progress, which renews its lease. The result of a task is sent until the control plane accepts it. Requests use HTTP/1.0 with a total deadline, and a response only counts if its length is right. Task contents never go to the log.
@@ -244,7 +244,7 @@ The only privileged component on a worker. It accepts one bounded JSON request p
 
 ### Reverse proxy (Caddy)
 
-Caddy is configured at startup via `infra/ansible/templates/Caddyfile.j2` with `on_demand_tls`. Each successful deployment calls `POST /load` on the Caddy Admin API (`:2019`, localhost-only) with an updated full config that splices in or replaces the app's route:
+Caddy is configured at startup via `infra/ansible/templates/Caddyfile.j2` with `on_demand_tls`. The control plane compares the routes in Caddy with the running deployments and, if they differ, calls `POST /load` on the Caddy Admin API (`:2019`, localhost-only) with a new full config. Each app has one route:
 
 ```json
 {
@@ -255,7 +255,7 @@ Caddy is configured at startup via `infra/ansible/templates/Caddyfile.j2` with `
 }
 ```
 
-The `@id` field allows idempotent updates — the existing route for that app is removed before inserting the new one. The `/api/v1/tls/ask` endpoint gates On-Demand TLS issuance: Caddy only requests a certificate for a domain if the control plane confirms it has a running deployment.
+The `@id` prefix `forge-` marks the routes that Forge owns; it leaves all others as they are. The `/api/v1/tls/ask` endpoint gates On-Demand TLS issuance: Caddy only requests a certificate for a domain if the control plane confirms it has a running deployment.
 
 For Cloudflare-hosted zones, you can enable DNS-01 automation with `forge_caddy_dns_cloudflare_enabled=true` and `vault_cloudflare_api_token` in Ansible vault. This removes ACME dependency on public reachability of ports `80` and `443` during certificate validation.
 
@@ -273,12 +273,12 @@ Two independent Terraform stacks under `infra/terraform/`:
 
 | | AWS | OCI |
 |---|---|---|
-| Control plane | `t3.micro`, public subnet | `VM.Standard.E2.1.Micro`, public subnet |
-| Worker | `t3.micro`, **private subnet** | `VM.Standard.A1.Flex` (ARM), **private subnet** |
-| Outbound | NAT gateway (`create_nat_gateway=true` default) | NAT gateway or `worker_assign_public_ip=true` (free tier default) |
-| DNS | Route53 A records | OCI DNS (optional) |
+| Control plane | `t3.micro`, public subnet | `VM.Standard.A1.Flex` (ARM), public subnet |
+| Worker | `t3.micro`, private subnet | `VM.Standard.A1.Flex` (ARM), own subnet with a public IP |
+| Worker outbound | NAT gateway, which costs money; `create_nat_gateway=false` uses a public IP instead | public IP; `create_nat_gateway=true` with `worker_assign_public_ip=false` uses a NAT gateway instead |
+| DNS | Route53 A records (optional) | OCI DNS (optional) |
 
-Workers have no public IP and no inbound internet access. They communicate with the control plane over the VPC private network. Only ports 80/443 (Caddy), 22 (SSH from admin CIDR), 3000 (Grafana from admin CIDR), and 8080 (control plane API from VPC CIDR) are open on the control plane. Workers only accept connections from the control plane security group on port 9108 (exporter) and 20000-39999 (app ports for Caddy proxying).
+Workers accept no connections from the internet, even when they have a public IP for outbound traffic. They communicate with the control plane over the VPC private network. Only ports 80/443 (Caddy), 22 (SSH from admin CIDR), 3000 (Grafana from admin CIDR), and 8080 (control plane API from VPC CIDR) are open on the control plane. Workers only accept connections from the control plane (on OCI, from the whole VCN): ports 22 (SSH), 9108 (exporter) and 20000-39999 (app ports for Caddy proxying).
 
 The database is on its own volume, and neither a new machine image nor `terraform destroy` removes it or the control plane. Prometheus and Alertmanager listen only on loopback.
 
@@ -325,9 +325,10 @@ env:                      # secret keys to inject; values stored encrypted in va
 make build
 make test
 
-# Check release metadata for Go binaries
+# Check release metadata
 ./bin/forge-control-plane --version
 ./bin/forge-exporter --version
+./bin/forge-launcher --version
 
 # Generate credentials
 export FORGE_MASTER_KEY="$(openssl rand -base64 32)"
@@ -373,10 +374,12 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `GET` | `/api/v1/apps` | admin | List the latest deployment per app |
 | `GET` | `/api/v1/deployments` | admin | List recent deployments (last 100) |
 | `POST` | `/api/v1/deployments` | admin | Trigger a manual deployment from an allowed repo/branch |
+| `GET` | `/api/v1/deployments/{id}/logs` | admin | Stored output of a deployment; `page` and `limit` (default 200) |
 | `POST` | `/api/v1/deployments/{id}/rollback` | admin | Create a new deployment from a previous deployment commit |
 | `POST` | `/api/v1/deployments/{id}/retry` | admin | Requeue the newest deployment of an app if it failed or was stopped; `409` while its old process still has to stop |
 | `DELETE` | `/api/v1/deployments/{id}` | admin | Stop a deployment in any state, including its retries; `202` until the worker confirms |
 | `PUT` | `/api/v1/apps/{app}/secrets/{key}` | admin | Encrypt and store a secret; before the first deployment, send `repo` too |
+| `DELETE` | `/api/v1/apps/{app}/secrets/{key}` | admin | Delete a secret |
 | `DELETE` | `/api/v1/apps/{app}` | admin | Release an app name and delete its secrets; the app must be stopped |
 | `GET` | `/api/v1/apps/{app}/secrets` | admin | List secret key names (not values) |
 | `GET` | `/api/v1/repos` | admin | List allowed repos, source, credential status, and credential scope |
@@ -389,6 +392,13 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `PUT` | `/api/v1/repos/{owner}/credential` | admin | Store an encrypted GitHub token for all allowed repos under an owner/org |
 | `GET` | `/api/v1/repos/{owner}/credential` | admin | Check whether an owner/org credential exists |
 | `DELETE` | `/api/v1/repos/{owner}/credential` | admin | Delete an owner/org credential |
+| `GET` | `/api/v1/tls/ask` | none | Tells Caddy whether a host may get a certificate |
+| `POST` | `/api/v1/agents/register` | agent | Register at startup |
+| `POST` | `/api/v1/agents/{id}/heartbeat` | agent | Report load and the task in progress |
+| `GET` | `/api/v1/agents/{id}/tasks` | agent | Wait for the next task |
+| `POST` | `/api/v1/agents/{id}/tasks/{task}/repo-credential` | agent | Get the clone token of the assigned task |
+| `POST` | `/api/v1/tasks/{id}/events` | agent | Send task output |
+| `POST` | `/api/v1/tasks/{id}/complete` | agent | Report the result of a task |
 | `GET` | `/healthz` | none | Control plane health check |
 | `GET` | `/metrics` | loopback or admin | Prometheus metrics |
 
@@ -429,7 +439,7 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_AGENT_USER` | — | `forge` | Launcher: the only user allowed to connect |
 | `FORGE_BUILD_TIMEOUT` | — | `1800` | Agent: max time for all build commands, in seconds |
 | `FORGE_GIT_TIMEOUT` | — | `300` | Agent: max time per git command, in seconds |
-| `FORGE_AGENT_POLL_SECONDS` | — | `2` | Agent: task poll interval |
+| `FORGE_AGENT_POLL_SECONDS` | — | `2` | Agent: pause between two requests for work |
 | `FORGE_METRICS_SOCKET` | — | `/tmp/forge-agent-metrics.sock` | Agent: Unix socket for worker metrics |
 | `FORGE_EXPORTER_ADDR` | — | `:9108` | Exporter listen address |
 | `FORGE_AGENT_METRICS_SOCKET` | — | `/tmp/forge-agent-metrics.sock` | Exporter source Unix socket |
@@ -518,7 +528,8 @@ The `admin` subdomain is reserved. To deploy the bundled admin console at `admin
 | Reverse proxy | Caddy | nginx | JSON Admin API for dynamic config without reload; built-in ACME/On-Demand TLS |
 | Isolation model | cgroups v2 + Linux namespaces | Docker, containerd | No daemon dependency; exercises Linux primitives directly; no unisolated fallback |
 | Infrastructure | Terraform (AWS + OCI) + Ansible | Docker Compose, k8s | Reproducible cloud infrastructure with clear separation between provisioning and configuration |
-| Rollback | Restore previous deployment's Caddy route | Blue-green swap | Simplest correct behaviour: if new deployment fails, re-point the proxy at the last known-good process |
+| Updates | Start the new version, switch the route, then stop the old one | Stop first, then start | If the new version fails, the old one never stopped serving |
+| Rollback | New deployment of an earlier commit | Keep old processes or build artifacts | Uses the same path as every deployment; costs a rebuild |
 
 ---
 
@@ -542,15 +553,17 @@ Forge/
 │       └── vault/          # AES-256-GCM encryption
 ├── launcher/               # Rust launcher that isolates builds and apps + systemd unit
 ├── tests/
+│   ├── ansible/            # playbook on two disposable machines, alert rules
 │   ├── console/            # admin console tests
 │   └── container/          # isolation, lifecycle and e2e tests with real units
 ├── examples/
 │   ├── forge-admin/        # Python stdlib admin console for Forge
 │   ├── release-board/      # Python/FastAPI status page
 │   ├── mission-control/    # Python deployment dashboard
-│   └── signal-hub/         # Go WebSocket hub
+│   ├── signal-hub/         # Go operations console
+│   └── smoke-app/          # smallest app, for a first deployment
 ├── infra/
-│   ├── ansible/            # playbook, templates, vault example
+│   ├── ansible/            # playbook, templates, backup job, vault example
 │   └── terraform/
 │       ├── aws/            # VPC, subnets, EC2, Route53, security groups
 │       └── oci/            # VCN, subnets, compute, NAT gateway
@@ -559,8 +572,11 @@ Forge/
 │   ├── alertmanager.yml    # Alertmanager routing
 │   └── grafana/            # dashboard + datasource provisioning
 ├── docs/
+│   ├── adr/forge-launcher.md   # why and how apps are isolated
 │   ├── aws-deploy.md
+│   ├── github-actions-setup.md # secrets and variables of the workflows
 │   ├── oci-deploy.md
+│   ├── operations.md           # state, host keys, backups, restore
 │   ├── runtime-model.md
 │   ├── slo.md
 │   ├── testing.md
@@ -583,6 +599,10 @@ Contributions are welcome. Forge has automated checks for the Go control plane, 
 
 - Go vet, lint, tests, race detector, coverage, and vulnerability checks.
 - C strict compilation and `cppcheck`.
+- Rust format, Clippy and tests.
+- Admin console tests.
+- Container tests of isolation, lifecycle, builds, protocol, state and backups with the real systemd units.
+- The Ansible playbook against two disposable machines, and tests of the alert rules.
 - Terraform format/validate and Ansible lint.
 - Shell script linting.
 - `forge.yaml` example validation.
