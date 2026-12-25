@@ -6,6 +6,11 @@
 
 - A daily backup of the persistent data of apps on each worker, with the alert `ForgeDataBackupFailing`.
 - The admin console shows where the data of an app is.
+- The alert `ForgeWorkerDiskFull`. A worker with less than 5 percent of free disk space refuses builds.
+
+### Fixed
+
+- If something on a worker reloaded the firewall, apps could reach each other and visitors could not reach them until the launcher restarted. The rules now come back within seconds.
 
 ## v3.0.0
 

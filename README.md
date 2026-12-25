@@ -464,6 +464,7 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_AGENT_USER` | — | `forge` | Launcher: the only user allowed to connect |
 | `FORGE_BUILD_TIMEOUT` | — | `1800` | Agent: max time for all build commands, in seconds |
 | `FORGE_GIT_TIMEOUT` | — | `300` | Agent: max time per git command, in seconds |
+| `FORGE_MIN_DISK_FREE_PERCENT` | — | `5` | Agent: a build fails at once if less of the disk is free |
 | `FORGE_AGENT_POLL_SECONDS` | — | `2` | Agent: pause between two requests for work |
 | `FORGE_METRICS_SOCKET` | — | `/tmp/forge-agent-metrics.sock` | Agent: Unix socket for worker metrics |
 | `FORGE_EXPORTER_ADDR` | — | `:9108` | Exporter listen address |

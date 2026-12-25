@@ -28,6 +28,15 @@ groups:
           summary: "The Forge worker {{ $labels.instance }} does not answer."
           description: Its exporter cannot be reached or the agent behind it is not running.
 
+      - alert: ForgeWorkerDiskFull
+        expr: forge_agent_disk_free_ratio < 0.15
+        for: 10m
+        labels:
+          severity: ticket
+        annotations:
+          summary: "The disk of the Forge worker {{ $labels.instance }} is almost full."
+          description: Less than 15 percent is free. Below 5 percent the worker refuses builds, and a full disk affects every app on it.
+
       - alert: ForgeRoutesOutOfSync
         expr: forge_routes_in_sync == 0
         for: 5m

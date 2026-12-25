@@ -39,7 +39,7 @@ A daily job on the worker archives every volume. It freezes the cgroups of the a
 - **Network storage:** needs a service to run and pay for, and SQLite locks are unreliable on it.
 
 ## Remaining risks
-- A volume has no size limit, as deployment trees have none. One app can fill the disk of its worker.
+- A volume has no size limit, as deployment trees have none. One app can fill the disk of its worker. An alert fires below 15 percent of free space, and builds are refused below 5.
 - Backups stay on the worker unless the operator sends them elsewhere. An app whose data takes longer than the limit to copy is only backed up while it is stopped.
 - The files in a volume belong to hostile code. A tool that root runs inside one may follow a link to any file of the worker, so the documented steps only move, archive and unpack whole directories.
 - A compromised agent can ask the launcher to mount the volume of any app on its worker. It can already read their secrets.

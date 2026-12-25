@@ -35,6 +35,7 @@ tests:
       # The last backup is 40 hours older than the start.
       - { series: forge_last_backup_timestamp_seconds, values: -144000x90 }
       - { series: forge_data_backup_failed, values: 1x90 }
+      - { series: forge_agent_disk_free_ratio, values: 0.1x90 }
     promql_expr_test:
       - expr: count by (alertname) (ALERTS{alertstate="firing"})
         eval_time: 80m
@@ -47,3 +48,4 @@ tests:
           - { labels: '{alertname="ForgeDeploymentFailures"}', value: 1 }
           - { labels: '{alertname="ForgeBackupMissing"}', value: 1 }
           - { labels: '{alertname="ForgeDataBackupFailing"}', value: 1 }
+          - { labels: '{alertname="ForgeWorkerDiskFull"}', value: 1 }
