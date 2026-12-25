@@ -1,6 +1,6 @@
 [package]
 name = "forge-launcher"
-version = "2.0.0"
+version = "3.0.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Privileged broker that runs each Forge app under its own UID, cgroup and namespaces"
