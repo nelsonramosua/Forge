@@ -2,14 +2,16 @@
 
 use nix::fcntl::{fcntl, FcntlArg, OFlag};
 use nix::mount::{mount, MsFlags};
-use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal};
-use nix::sys::wait::{waitpid, WaitStatus};
+use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
+use nix::sys::signal::{kill, SaFlags, SigAction, SigHandler, SigSet, SigmaskHow, Signal};
+use nix::sys::signalfd::{SfdFlags, SignalFd};
+use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{chdir, execve, fork, pipe2, setgroups, setresgid, setresuid, setsid, ForkResult, Gid, Pid, Uid};
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, File};
 use std::io::{Read, Write};
 use std::net::Ipv4Addr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +19,9 @@ use crate::network::{configure, resolver};
 
 /// Written when every setup step has succeeded. A setup that ends without it has failed, whatever the reason.
 const READY: &str = "ready";
+/// Descriptors of the new process: the status pipe and the pipe that asks PID 1 to stop the app.
+const STATUS: RawFd = 3;
+const STOP: RawFd = 4;
 
 /// What to start and where.
 pub struct Launch {
@@ -44,6 +49,15 @@ pub struct Child {
     pub pidfd: OwnedFd,
     /// Read end of the app's stdout and stderr, non-blocking.
     pub output: OwnedFd,
+    stop: OwnedFd,
+}
+
+impl Child {
+    /// Asks PID 1 to send SIGTERM to every process of the app. The launcher cannot do that itself, because it lacks `CAP_KILL`.
+    pub fn terminate(&self) {
+        // Fails only if PID 1 is gone, and then nothing is left to stop.
+        let _ = nix::unistd::write(&self.stop, &[1]);
+    }
 }
 
 struct Prepared {
@@ -65,6 +79,7 @@ pub fn spawn(launch: &Launch, cgroup: &File, connect: impl FnOnce(Pid) -> Result
     };
     let (output_read, output_write) = pipe2(OFlag::O_CLOEXEC).map_err(|e| format!("cannot create output pipe: {e}"))?;
     let (error_read, error_write) = pipe2(OFlag::O_CLOEXEC).map_err(|e| format!("cannot create status pipe: {e}"))?;
+    let (stop_read, stop_write) = pipe2(OFlag::O_CLOEXEC).map_err(|e| format!("cannot create stop pipe: {e}"))?;
     let (connected_read, connected_write) = pipe2(OFlag::O_CLOEXEC).map_err(|e| format!("cannot create network pipe: {e}"))?;
 
     let mut pidfd: RawFd = -1;
@@ -82,7 +97,7 @@ pub fn spawn(launch: &Launch, cgroup: &File, connect: impl FnOnce(Pid) -> Result
         if !matches!(File::from(connected_read).read(&mut [0u8; 1]), Ok(1)) {
             exit(127);
         }
-        child(launch, &prepared, output_write.as_raw_fd(), error_write.as_raw_fd());
+        child(launch, &prepared, output_write.as_raw_fd(), error_write.as_raw_fd(), stop_read.as_raw_fd());
     }
     if pid < 0 {
         return Err(format!("cannot create namespaces for the app: {}", std::io::Error::last_os_error()));
@@ -92,6 +107,7 @@ pub fn spawn(launch: &Launch, cgroup: &File, connect: impl FnOnce(Pid) -> Result
     let pid = Pid::from_raw(pid as i32);
     drop(output_write);
     drop(error_write);
+    drop(stop_read);
     drop(connected_read);
     if let Err(error) = connect(pid).and_then(|()| File::from(connected_write).write_all(&[1]).map_err(|e| format!("cannot continue: {e}"))) {
         let _ = nix::sys::signal::kill(pid, Signal::SIGKILL);
@@ -114,7 +130,12 @@ pub fn spawn(launch: &Launch, cgroup: &File, connect: impl FnOnce(Pid) -> Result
         ));
     }
     fcntl(&output_read, FcntlArg::F_SETFL(OFlag::O_NONBLOCK)).map_err(|e| format!("cannot configure output pipe: {e}"))?;
-    Ok(Child { pid, pidfd, output: output_read })
+    Ok(Child {
+        pid,
+        pidfd,
+        output: output_read,
+        stop: stop_write,
+    })
 }
 
 pub fn exit(code: i32) -> ! {
@@ -133,38 +154,76 @@ fn report(status: RawFd, message: &str) -> ! {
 }
 
 /// Runs in the new process as PID 1 of the app's namespace and never returns.
-fn child(launch: &Launch, prepared: &Prepared, output: RawFd, error: RawFd) -> ! {
-    // The status pipe is moved to descriptor 3, so everything above it can be closed.
-    if let Err(message) = redirect(output, error) {
+fn child(launch: &Launch, prepared: &Prepared, output: RawFd, error: RawFd, stop: RawFd) -> ! {
+    // The pipes are moved to the lowest descriptors, so everything above them can be closed.
+    if let Err(message) = redirect(output, error, stop) {
         report(error, &message);
     }
     if let Err(message) = configure(launch.address).and_then(|()| filesystem(launch)).and_then(|()| drop_privileges(launch.uid)) {
-        report(3, &message);
+        report(STATUS, &message);
     }
-    send(3, READY);
+    let children = match watch_children() {
+        Ok(children) => children,
+        Err(e) => report(STATUS, &format!("cannot watch the app: {e}")),
+    };
+    send(STATUS, READY);
     // SAFETY: the process is single-threaded, so the forked child may keep running arbitrary code.
     match unsafe { fork() } {
         Ok(ForkResult::Child) => {
-            let result = setsid()
+            let result = SigSet::empty()
+                .thread_set_mask()
+                .and_then(|()| setsid())
                 .and_then(|_| chdir(prepared.src.as_c_str()))
                 .and_then(|()| execve(c"/bin/sh", &prepared.argv, &prepared.envp).map(|_| ()));
-            report(3, &format!("cannot execute the app: {}", result.err().map_or_else(String::new, |e| e.to_string())));
+            report(STATUS, &format!("cannot execute the app: {}", result.err().map_or_else(String::new, |e| e.to_string())));
         }
-        Ok(ForkResult::Parent { child }) => init(child),
-        Err(e) => report(3, &format!("cannot fork: {e}")),
+        Ok(ForkResult::Parent { child }) => init(child, &children),
+        Err(e) => report(STATUS, &format!("cannot fork: {e}")),
     }
 }
 
-/// PID 1: reaps orphans and exits with the app, which makes the kernel kill everything left in the namespace.
-fn init(app: Pid) -> ! {
-    // SAFETY: closing a range of descriptors passes no pointers, and this process uses none of them any more.
-    unsafe { libc::close_range(0, libc::c_uint::MAX, 0) };
+/// Returns a descriptor that becomes readable when a child ends. The signal is blocked before the first child exists, so none is missed.
+fn watch_children() -> nix::Result<SignalFd> {
+    let mut signals = SigSet::empty();
+    signals.add(Signal::SIGCHLD);
+    signals.thread_swap_mask(SigmaskHow::SIG_SETMASK)?;
+    SignalFd::with_flags(&signals, SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK)
+}
+
+/// PID 1: reaps orphans and exits with the app, which makes the kernel kill everything left in the namespace. Once asked to stop, it signals every process and waits for all of them, because a shell ends at SIGTERM before the server it started.
+fn init(app: Pid, children: &SignalFd) -> ! {
+    // SAFETY: closing a range of descriptors passes no pointers, and this process does not use these any more.
+    unsafe { libc::close_range(0, STATUS as libc::c_uint, 0) };
+    // SAFETY: `redirect` opened this descriptor, and nothing closes it before the process ends.
+    let stop = unsafe { BorrowedFd::borrow_raw(STOP) };
+    let (mut code, mut stopping) = (127, false);
     loop {
-        match waitpid(None, None) {
-            Ok(WaitStatus::Exited(pid, code)) if pid == app => exit(code),
-            Ok(WaitStatus::Signaled(pid, signal, _)) if pid == app => exit(128 + signal as i32),
-            Err(nix::errno::Errno::ECHILD) => exit(127),
-            _ => {}
+        match waitpid(None, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) => {}
+            Err(nix::errno::Errno::ECHILD) => exit(code),
+            Ok(ended) => {
+                code = match ended {
+                    WaitStatus::Exited(pid, status) if pid == app => status,
+                    WaitStatus::Signaled(pid, signal, _) if pid == app => 128 + signal as i32,
+                    _ => continue,
+                };
+                if stopping {
+                    continue;
+                }
+                exit(code)
+            }
+            Err(_) => continue,
+        }
+        let mut events = [PollFd::new(children.as_fd(), PollFlags::POLLIN), PollFd::new(stop, PollFlags::POLLIN)];
+        // Asked only once, so the second descriptor is left out afterwards.
+        let watched = if stopping { 1 } else { 2 };
+        let _ = poll(&mut events[..watched], PollTimeout::NONE);
+        let asked = events[1].revents().is_some_and(|events| !events.is_empty());
+        while matches!(children.read_signal(), Ok(Some(_))) {}
+        if asked && !stopping {
+            stopping = true;
+            // All processes of the namespace but this one.
+            let _ = kill(Pid::from_raw(-1), Signal::SIGTERM);
         }
     }
 }
@@ -177,7 +236,7 @@ fn check(result: libc::c_int, what: &str) -> Result<(), String> {
     }
 }
 
-fn redirect(output: RawFd, error: RawFd) -> Result<(), String> {
+fn redirect(output: RawFd, error: RawFd, stop: RawFd) -> Result<(), String> {
     // SAFETY: these calls only take descriptors and a static C string. The process never returns to code that owns the replaced descriptors.
     unsafe {
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
@@ -185,12 +244,14 @@ fn redirect(output: RawFd, error: RawFd) -> Result<(), String> {
         // Moved out of the way first, so that no dup2 below overwrites a descriptor that is still needed.
         let output = libc::fcntl(output, libc::F_DUPFD_CLOEXEC, 10);
         let error = libc::fcntl(error, libc::F_DUPFD_CLOEXEC, 10);
-        check(output.min(error), "cannot duplicate descriptors")?;
+        let stop = libc::fcntl(stop, libc::F_DUPFD_CLOEXEC, 10);
+        check(output.min(error).min(stop), "cannot duplicate descriptors")?;
         check(libc::dup2(null, 0), "cannot redirect stdin")?;
         check(libc::dup2(output, 1), "cannot redirect stdout")?;
         check(libc::dup2(output, 2), "cannot redirect stderr")?;
-        check(libc::dup3(error, 3, libc::O_CLOEXEC), "cannot keep the status pipe")?;
-        check(libc::close_range(4, libc::c_uint::MAX, 0), "cannot close inherited descriptors")
+        check(libc::dup3(error, STATUS, libc::O_CLOEXEC), "cannot keep the status pipe")?;
+        check(libc::dup3(stop, STOP, libc::O_CLOEXEC), "cannot keep the stop pipe")?;
+        check(libc::close_range(STOP as libc::c_uint + 1, libc::c_uint::MAX, 0), "cannot close inherited descriptors")
     }
 }
 

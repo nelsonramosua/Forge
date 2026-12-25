@@ -5,12 +5,12 @@ use crate::jobs::Job;
 use crate::logs::{Ring, READ};
 use crate::network::{AppNetwork, Networks};
 use crate::protocol::{Request, Target, Work};
-use crate::sandbox::{base_env, spawn, Launch};
+use crate::sandbox::{base_env, spawn, Child, Launch};
 use crate::server::respond;
 use crate::tree::Trees;
 use crate::volume::Volumes;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
-use nix::unistd::{read, Gid, Pid, Uid};
+use nix::unistd::{read, Gid, Uid};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -22,6 +22,8 @@ const APP_PIDS: u32 = 512;
 const NETWORK_CHECK: Duration = Duration::from_secs(5);
 /// Compilers and package managers start far more processes and threads than an app.
 const BUILD_PIDS: u32 = 2048;
+/// Time an app gets to finish its work after SIGTERM. The unit's `TimeoutStopSec` has to be longer.
+pub const STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// A running or finished app or build command.
 struct App {
@@ -30,9 +32,9 @@ struct App {
     request_id: String,
     cgroup: AppCgroup,
     network: AppNetwork,
-    pid: Pid,
-    pidfd: OwnedFd,
-    output: Option<OwnedFd>,
+    child: Child,
+    /// Whether the output pipe is still open.
+    has_output: bool,
     ring: Ring,
     /// Sequence number of the last log chunk served, used to rotate between apps.
     served: u64,
@@ -41,6 +43,8 @@ struct App {
     /// Set for build commands, which are killed at this time.
     deadline: Option<Instant>,
     timed_out: bool,
+    /// Set while the app may finish its work before it is stopped: the time it is killed, and who waits for that.
+    stopping: Option<(Instant, OwnedFd)>,
 }
 
 /// All apps started by this launcher, keyed by deployment.
@@ -79,13 +83,15 @@ impl App {
             if self.paused() {
                 return;
             }
-            let Some(output) = &self.output else { return };
-            match read(output, &mut buffer) {
-                Ok(0) => self.output = None,
+            if !self.has_output {
+                return;
+            }
+            match read(&self.child.output, &mut buffer) {
+                Ok(0) => self.has_output = false,
                 Ok(count) => self.ring.push(&buffer[..count]),
                 Err(nix::errno::Errno::EINTR) => {}
                 Err(nix::errno::Errno::EAGAIN) => return,
-                Err(_) => self.output = None,
+                Err(_) => self.has_output = false,
             }
         }
     }
@@ -95,7 +101,7 @@ impl App {
         if self.exit_code.is_some() {
             return;
         }
-        let code = match waitpid(self.pid, Some(flags)) {
+        let code = match waitpid(self.child.pid, Some(flags)) {
             Ok(WaitStatus::Exited(_, code)) => code,
             Ok(WaitStatus::Signaled(_, signal, _)) => 128 + signal as i32,
             Ok(_) | Err(nix::errno::Errno::EINTR) => return,
@@ -153,11 +159,8 @@ impl Apps {
                 }
                 Err(error) => Err(error),
             },
-            Request::Stop { target } => match self.idle(&target).and_then(|()| self.stop(&target)) {
-                Ok(()) => {
-                    let trees = self.trees.clone();
-                    return self.start(target.deployment, client, json!({}), move || trees.remove(&target));
-                }
+            Request::Stop { target } => match self.idle(&target) {
+                Ok(()) => return self.finish(target, client),
                 Err(error) => Err(error),
             },
         };
@@ -165,7 +168,8 @@ impl Apps {
     }
 
     fn idle(&self, target: &Target) -> Result<(), String> {
-        if self.jobs.contains_key(&target.deployment) {
+        let stopping = self.apps.get(&target.deployment).is_some_and(|app| app.stopping.is_some());
+        if stopping || self.jobs.contains_key(&target.deployment) {
             return Err("another operation on this deployment is still running".into());
         }
         Ok(())
@@ -247,15 +251,15 @@ impl Apps {
             request_id: work.request_id,
             cgroup,
             network,
-            pid: child.pid,
-            pidfd: child.pidfd,
-            output: Some(child.output),
+            child,
+            has_output: true,
             ring: Ring::default(),
             served: 0,
             exit_code: None,
             oom_killed: false,
             deadline,
             timed_out: false,
+            stopping: None,
             target,
         };
         self.apps.insert(app.target.deployment, app);
@@ -274,7 +278,7 @@ impl Apps {
                 "exit_code": code,
                 "oom_killed": app.oom_killed,
                 "timed_out": app.timed_out,
-                "output_pending": app.output.is_some() || !app.ring.is_empty(),
+                "output_pending": app.has_output || !app.ring.is_empty(),
             }),
         }
     }
@@ -291,6 +295,30 @@ impl Apps {
         json!({ "more": true, "running": running, "task_id": app.task_id, "request_id": app.request_id, "data": data, "dropped": dropped })
     }
 
+    /// Asks a running app to end and removes its tree afterwards. Builds have nothing to finish and are killed.
+    fn finish(&mut self, target: Target, client: OwnedFd) {
+        if let Some(app) = self.apps.get_mut(&target.deployment).filter(|app| app.target == target && app.deadline.is_none()) {
+            app.reap(WaitPidFlag::WNOHANG);
+            if app.exit_code.is_none() {
+                app.child.terminate();
+                app.stopping = Some((Instant::now() + STOP_GRACE, client));
+                return;
+            }
+        }
+        self.remove(target, client);
+    }
+
+    fn remove(&mut self, target: Target, client: OwnedFd) {
+        match self.stop(&target) {
+            Ok(()) => {
+                let trees = self.trees.clone();
+                self.start(target.deployment, client, json!({}), move || trees.remove(&target));
+            }
+            Err(error) => respond(&client, Err(error)),
+        }
+    }
+
+    /// Kills whatever is left of a deployment and forgets it.
     fn stop(&mut self, target: &Target) -> Result<(), String> {
         let Some(app) = self.apps.get_mut(&target.deployment) else { return Ok(()) };
         if app.target != *target {
@@ -308,11 +336,11 @@ impl Apps {
     pub fn watches(&self) -> Vec<(Watch, BorrowedFd<'_>)> {
         let mut watches = Vec::new();
         for (id, app) in &self.apps {
-            if let Some(output) = app.output.as_ref().filter(|_| !app.paused()) {
-                watches.push((Watch::Output(*id), output.as_fd()));
+            if app.has_output && !app.paused() {
+                watches.push((Watch::Output(*id), app.child.output.as_fd()));
             }
             if app.exit_code.is_none() {
-                watches.push((Watch::Exit(*id), app.pidfd.as_fd()));
+                watches.push((Watch::Exit(*id), app.child.pidfd.as_fd()));
             }
         }
         watches.extend(self.jobs.iter().map(|(id, job)| (Watch::Job(*id), job.result())));
@@ -341,16 +369,31 @@ impl Apps {
         }
     }
 
-    /// Returns the time until the next build has to be killed or the network has to be checked.
+    /// Returns the time until the next app or build has to be killed or the network has to be checked.
     pub fn next_timeout(&self) -> Duration {
-        let deadlines = self.apps.values().filter(|app| app.exit_code.is_none()).filter_map(|app| app.deadline);
+        let deadlines = self
+            .apps
+            .values()
+            .filter(|app| app.exit_code.is_none())
+            .filter_map(|app| app.deadline.or(app.stopping.as_ref().map(|(end, _)| *end)));
         let next = self.network_checked + NETWORK_CHECK;
         deadlines.min().map_or(next, |deadline| deadline.min(next)).saturating_duration_since(Instant::now())
     }
 
-    /// Kills the builds that ran out of time.
+    /// Kills the builds that ran out of time, and completes the stops of apps that have ended or used up theirs.
     pub fn expire(&mut self) {
         let now = Instant::now();
+        let done = |app: &App| app.stopping.as_ref().is_some_and(|(end, _)| app.exit_code.is_some() || *end <= now);
+        let stopped: Vec<u32> = self.apps.iter().filter(|(_, app)| done(app)).map(|(id, _)| *id).collect();
+        for id in stopped {
+            let Some(app) = self.apps.get_mut(&id) else { continue };
+            let Some((_, client)) = app.stopping.take() else { continue };
+            if app.exit_code.is_none() {
+                log!("{}/{} did not end within {} s and is killed", app.target.app, id, STOP_GRACE.as_secs());
+            }
+            let target = app.target.clone();
+            self.remove(target, client);
+        }
         for app in self
             .apps
             .values_mut()
@@ -372,6 +415,17 @@ impl Apps {
     /// Reports whether any app is still running.
     pub fn any_running(&self) -> bool {
         self.apps.values().any(|app| app.exit_code.is_none())
+    }
+
+    /// Asks every app to end at shutdown. Builds are killed at once.
+    pub fn terminate_all(&mut self) {
+        for app in self.apps.values().filter(|app| app.exit_code.is_none() && app.stopping.is_none()) {
+            if app.deadline.is_none() {
+                app.child.terminate();
+            } else if let Err(error) = app.cgroup.kill() {
+                log!("{}/{}: {error}", app.target.app, app.target.deployment);
+            }
+        }
     }
 
     /// Kills whatever is left at shutdown.

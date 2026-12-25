@@ -28,12 +28,10 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// First kernel with `SO_PEERPIDFD`, which identifies the client without a PID-reuse race.
 const MIN_KERNEL: (u32, u32) = (6, 5);
-/// Time apps get to finish after SIGTERM. The unit's `TimeoutStopSec` has to be longer.
-const SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
 
 fn env_path(key: &str, fallback: &str) -> PathBuf {
     std::env::var_os(key).filter(|value| !value.is_empty()).map_or_else(|| fallback.into(), PathBuf::from)
@@ -100,8 +98,9 @@ fn run() -> Result<(), String> {
         apps.check_network();
     }
 
-    // systemd sent SIGTERM to the whole cgroup, so the apps are already shutting down.
-    let deadline = Instant::now() + SHUTDOWN_GRACE;
+    // systemd sent SIGTERM only to the launcher, so that no app gets it twice.
+    apps.terminate_all();
+    let deadline = Instant::now() + apps::STOP_GRACE;
     while apps.any_running() && Instant::now() < deadline {
         wait(&mut apps, None, PollTimeout::from(50u8), agent.uid)?;
     }
