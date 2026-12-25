@@ -258,7 +258,7 @@ func TestMigrationsRunOnceAndRefuseNewerDatabases(t *testing.T) {
 			t.Fatal(err)
 		}
 		var version int
-		if err := st.db.QueryRowContext(context.Background(), `PRAGMA user_version;`).Scan(&version); err != nil || version != 7 {
+		if err := st.db.QueryRowContext(context.Background(), `PRAGMA user_version;`).Scan(&version); err != nil || version != 8 {
 			t.Fatalf("version %d, error %v", version, err)
 		}
 		_ = st.Close()

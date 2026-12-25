@@ -70,6 +70,20 @@ func (s *Server) eligibleAgents(agents []store.Agent, appName string) []store.Ag
 	return eligible
 }
 
+// agentsWithData leaves only the worker that holds the data of an app. Without it the app waits, and the reason is shown, because it must not start with empty data somewhere else.
+func (s *Server) agentsWithData(ctx context.Context, agents []store.Agent, deployment store.Deployment) ([]store.Agent, error) {
+	data, found, err := s.store.AppData(ctx, deployment.AppName)
+	if err != nil || !found || data.AgentID == "" {
+		return agents, err
+	}
+	for _, agent := range agents {
+		if agent.ID == data.AgentID {
+			return []store.Agent{agent}, nil
+		}
+	}
+	return nil, s.store.SetDeploymentHealthObservation(ctx, deployment.ID, "unhealthy", fmt.Sprintf("waiting for the worker %s, which has the data of this app", data.AgentID))
+}
+
 // claimedPayload turns the stored payload into the one sent to the agent. Only a task that starts an app receives secrets.
 func (s *Server) claimedPayload(ctx context.Context, task *store.Task) (map[string]interface{}, error) {
 	if task.Action() == "stop" {
@@ -102,6 +116,15 @@ func (s *Server) claimedPayload(ctx context.Context, task *store.Task) (map[stri
 			env[key] = value
 		}
 	}
+	if wanted, _ := payload["data"].(bool); wanted {
+		appName, _ := payload["app_name"].(string)
+		data, err := s.store.EnsureAppData(ctx, appName)
+		if err != nil {
+			return nil, err
+		}
+		payload["volume"], payload["new_volume"] = data.Volume, data.AgentID == ""
+	}
+	delete(payload, "data")
 	delete(payload, "env_keys")
 	payload["env"] = env
 	return payload, nil
@@ -120,6 +143,7 @@ func (s *Server) stopPayload(ctx context.Context, task *store.Task) (map[string]
 	if err != nil {
 		return nil, err
 	}
+	delete(payload, "data")
 	delete(payload, "env_keys")
 	payload["action"] = "stop"
 	payload["build_commands"] = []string{}

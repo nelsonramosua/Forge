@@ -248,6 +248,10 @@ func (s *Store) AssignDeployment(ctx context.Context, id int64, agentID string, 
 		if err := t.exec(`UPDATE deployments SET assigned_agent_id=?, agent_state=? WHERE id=?;`, agentID, AgentStateTree, id); err != nil {
 			return err
 		}
+		// It may say why the deployment had to wait.
+		if err := t.exec(`DELETE FROM deployment_health_observations WHERE deployment_id=?;`, id); err != nil {
+			return err
+		}
 		return t.addTask(d, "build", payload)
 	})
 }
@@ -299,6 +303,10 @@ func (s *Store) FinishTask(ctx context.Context, taskID int64, outcome Outcome) (
 			return t.addTask(d, "run", outcome.RunPayload)
 		default:
 			if err := t.setStatus(&d, "running"); err != nil {
+				return err
+			}
+			// From now on the data matters, so the app stays with this worker.
+			if err := t.exec(`UPDATE app_data SET agent_id=? WHERE app_name=? AND EXISTS (SELECT 1 FROM deployments WHERE id=? AND json_extract(config_json, '$.data'));`, d.AssignedAgentID, d.AppName, d.ID); err != nil {
 				return err
 			}
 			return t.setHealth(d.ID, "healthy", "") // ForgetFailures resets the retries once the app has proved stable.

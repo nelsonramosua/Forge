@@ -84,7 +84,7 @@ func (s *Store) CreateDeploymentForRepo(ctx context.Context, repo string, delive
 	return d, nil
 }
 
-// ReleaseApp frees an app name and deletes its secrets, so that the next owner cannot read them.
+// ReleaseApp frees an app name, deletes its secrets and forgets its data, so that the next owner gets neither.
 func (s *Store) ReleaseApp(ctx context.Context, name string) error {
 	return s.inTx(ctx, func(tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `DELETE FROM apps WHERE name=?;`, name)
@@ -96,12 +96,12 @@ func (s *Store) ReleaseApp(ctx context.Context, name string) error {
 		} else if deleted == 0 {
 			return ErrAppUnclaimed
 		}
-		var active int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM deployments WHERE app_name=? AND status NOT IN ('failed', 'stopped');`, name).Scan(&active); err != nil {
+		if err := appIdle(ctx, tx, name); err != nil {
 			return err
 		}
-		if active > 0 {
-			return ErrAppActive
+		// Only the files stay on the worker; the next owner gets another volume.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM app_data WHERE app_name=?;`, name); err != nil {
+			return err
 		}
 		_, err = tx.ExecContext(ctx, `DELETE FROM secrets WHERE app_name=?;`, name)
 		return err

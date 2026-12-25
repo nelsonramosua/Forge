@@ -105,6 +105,34 @@ func (s *Server) claimAppForSecret(w http.ResponseWriter, r *http.Request, appNa
 	return err == nil
 }
 
+func (s *Server) handleAppData(w http.ResponseWriter, r *http.Request, appName string) {
+	var data store.AppData
+	var err error
+	switch r.Method {
+	case http.MethodGet:
+		var found bool
+		if data, found, err = s.store.AppData(r.Context(), appName); err == nil && !found {
+			err = store.ErrNoData
+		}
+	case http.MethodDelete:
+		data, err = s.store.ForgetAppData(r.Context(), appName)
+	default:
+		methodNotAllowed(w)
+		return
+	}
+	switch {
+	case errors.Is(err, store.ErrNoData):
+		writeError(w, http.StatusNotFound, err)
+	case errors.Is(err, store.ErrAppActive):
+		writeError(w, http.StatusConflict, err)
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, err)
+	default:
+		// The directory is relative to the data root of the worker.
+		writeJSON(w, http.StatusOK, map[string]interface{}{"app": appName, "worker": data.AgentID, "volume": data.Volume, "directory": fmt.Sprintf("%s/%d", sanitizeHost(appName), data.Volume)})
+	}
+}
+
 func (s *Server) handleAppRelease(w http.ResponseWriter, r *http.Request, appName string) {
 	if r.Method != http.MethodDelete {
 		methodNotAllowed(w)

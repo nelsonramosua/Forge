@@ -1104,6 +1104,10 @@ func (s *Server) handleAppSubroutes(w http.ResponseWriter, r *http.Request) {
 		s.handleAppRelease(w, r, appName)
 		return
 	}
+	if len(parts) == 2 && parts[1] == "data" {
+		s.handleAppData(w, r, appName)
+		return
+	}
 	if len(parts) < 2 || parts[1] != "secrets" {
 		http.NotFound(w, r)
 		return
@@ -1317,6 +1321,8 @@ func (s *Server) taskPayload(ctx context.Context, deployment store.Deployment, a
 		},
 		// Only the names are stored. The values are decrypted when the agent claims the task.
 		"env_keys": appConfig.Env,
+		// Replaced by the volume when the agent claims the task.
+		"data": appConfig.Data,
 	}, nil
 }
 
