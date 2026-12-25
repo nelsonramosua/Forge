@@ -1,0 +1,50 @@
+# Changelog
+
+## v2.0.0
+
+Builds and apps now run in isolation, and v1.0.0 has security problems that this release fixes. **Replace v1.0.0 with a new installation: there is no upgrade path.**
+
+### Breaking changes
+
+- Workers need Linux 6.5 or newer, cgroup v2 and systemd. A deployment fails if isolation is not available.
+- `forge-launcher` replaces `forge-build-runner`.
+- Every worker has its own token and an entry in `FORGE_AGENTS_FILE`, which also sets its address and capacity.
+- Every repository has its own webhook secret, shown in the admin console and by the API. `FORGE_GITHUB_WEBHOOK_SECRET` is only the key from which they are derived.
+- An app name belongs to the first repository that uses it.
+- `stop` deletes the files of the app.
+- `forge.yaml` and secrets have size limits, and health timeouts are limited to 10 seconds.
+- The metrics `forge_deployments` and `forge_tasks` no longer end in `_total`.
+- The playbook needs an alert receiver or `forge_alerts_disabled: true`. The deploy workflow also needs `FORGE_SSH_KNOWN_HOSTS` and `FORGE_DATA_DEVICE`.
+
+### Security
+
+- Each app and its build run under their own UID, with their own cgroup and namespaces. They cannot read the worker's token or the files and secrets of other apps, and memory and CPU limits apply.
+- A worker can only act on its own tasks.
+- A repository cannot take over the app name, secrets or webhooks of another one.
+- App secrets stay encrypted in the database until a worker starts the app.
+- The admin console rejects changes that come from other origins.
+- GitHub Actions connects only to machines whose host keys it knows.
+- Go 1.26.12 and newer dependencies fix known vulnerabilities.
+
+### Reliability
+
+- Workers send heartbeats during builds, and repeat results and output until the control plane accepts them.
+- State changes are single transactions. Stopped apps stay stopped, and nothing is left running after a failure or an update.
+- The control plane repairs its routes in Caddy.
+- The last version that worked is started again if a newer one failed.
+
+### Operations
+
+- The database has its own volume, a daily verified backup and a tested restore procedure.
+- A new Ubuntu image no longer replaces the machines.
+- Ansible deploys only committed files and restarts only what changed.
+- New alerts for routes, apps, failed deployments and backups.
+
+### Known limits
+
+- Tested in x86-64 containers, including the complete playbook, but not on real AWS or OCI machines. On arm64 only the build is checked, not a deployment.
+- Apps on the same worker share its network and can reach each other's ports.
+
+## v1.0.0
+
+First release.
