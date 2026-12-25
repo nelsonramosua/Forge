@@ -627,8 +627,9 @@
   # Handlers run in this order.
   handlers:
     - name: Restart systemd-resolved
-      ansible.builtin.command: systemctl try-restart systemd-resolved
-      changed_when: true
+      ansible.builtin.systemd:
+        name: systemd-resolved
+        state: restarted
 
     - name: Restart forge-launcher
       ansible.builtin.systemd:
