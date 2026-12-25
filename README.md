@@ -571,6 +571,7 @@ Forge/
 │   ├── alerts.yml          # Prometheus alert rules
 │   ├── alertmanager.yml    # Alertmanager routing
 │   └── grafana/            # dashboard + datasource provisioning
+├── CHANGELOG.md
 ├── docs/
 │   ├── adr/forge-launcher.md   # why and how apps are isolated
 │   ├── aws-deploy.md
