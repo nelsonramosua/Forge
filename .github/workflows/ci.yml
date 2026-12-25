@@ -296,7 +296,8 @@ jobs:
   # 8. Real units in a disposable privileged container
   e2e:
     name: Container (${{ matrix.suite }})
-    runs-on: ubuntu-latest
+    # Same release as the containers: a binary built against a newer glibc does not start in them.
+    runs-on: ubuntu-22.04
     needs: [go, c, rust]
     timeout-minutes: 15
     strategy:
