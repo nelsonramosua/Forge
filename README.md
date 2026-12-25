@@ -87,9 +87,49 @@ GitHub
 └──────────────────────────────────────────────┘
 ```
 
-Perhaps easier to visualize with an architecture *mermaid* diagram:
+The same architecture as a diagram:
 
-![Forge architecture](docs/architecture.png)
+```mermaid
+flowchart LR
+  github["GitHub<br/>push webhook"]
+  users["Internet<br/>HTTPS users"]
+
+  subgraph cp["Control-plane host"]
+    caddy["Caddy<br/>TLS and app routes"]
+    server["forge-control-plane (Go)<br/>API, webhooks, scheduler,<br/>health probes, route sync"]
+    db[("SQLite on its own volume<br/>state and encrypted secrets")]
+    backup["forge-backup<br/>daily verified copy"]
+    obs["Prometheus, Alertmanager,<br/>Grafana"]
+  end
+
+  subgraph worker["Worker host"]
+    agent["forge-agent (C11, unprivileged)<br/>git, health checks, logs"]
+    launcher["forge-launcher (Rust, root)<br/>UIDs, cgroups, namespaces"]
+    build["Build commands<br/>UID of the app, no secrets"]
+    app["App<br/>own UID, cgroup and namespaces"]
+    exporter["forge-exporter<br/>:9108"]
+  end
+
+  receiver["Alert webhook"]
+
+  github -->|"signed webhook"| caddy
+  users --> caddy
+  caddy -->|"base domain"| server
+  caddy -->|"app domains, private IP:port"| app
+  server -->|"routes, Admin API :2019"| caddy
+  server <--> db
+  db --> backup
+  agent -->|"polls tasks, sends heartbeats,<br/>output and results, :8080"| server
+  agent -->|"Unix socket"| launcher
+  launcher --> build
+  launcher --> app
+  agent -->|"health checks"| app
+  server -->|"health probes"| app
+  exporter -->|"Unix socket"| agent
+  obs -->|"scrapes"| server
+  obs -->|"scrapes"| exporter
+  obs --> receiver
+```
 
 ---
 
