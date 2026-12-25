@@ -15,15 +15,7 @@ type CommitStatus struct {
 
 // DueCommitStatuses compares what GitHub was told with the deployments that changed since the cutoff. Success is final: what happens to an app later says nothing about its commit.
 func (s *Store) DueCommitStatuses(ctx context.Context, now time.Time, cutoff time.Time) ([]CommitStatus, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT * FROM deployments d
-WHERE updated_at>? AND NOT EXISTS (SELECT 1 FROM commit_status c WHERE c.deployment_id=d.id AND (c.state='success' OR c.next_at>?))
-ORDER BY id;`, timestamp(cutoff), timestamp(now))
-	if err != nil {
-		return nil, err
-	}
-	deployments, err := scanDeployments(rows)
-	_ = rows.Close()
+	deployments, err := s.openCommitStatuses(ctx, now, cutoff)
 	if err != nil {
 		return nil, err
 	}
@@ -42,6 +34,18 @@ ORDER BY id;`, timestamp(cutoff), timestamp(now))
 		}
 	}
 	return due, nil
+}
+
+func (s *Store) openCommitStatuses(ctx context.Context, now time.Time, cutoff time.Time) ([]Deployment, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT * FROM deployments d
+WHERE updated_at>? AND NOT EXISTS (SELECT 1 FROM commit_status c WHERE c.deployment_id=d.id AND (c.state='success' OR c.next_at>?))
+ORDER BY id;`, timestamp(cutoff), timestamp(now))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	return scanDeployments(rows)
 }
 
 // CommitStatusSent records that GitHub accepted a state.
