@@ -365,6 +365,23 @@ scripts/e2e-local.sh
 
 ---
 
+## Command line
+
+`forge` manages an installation from your own machine. Build it with `make build-cli`, or take it from a release.
+
+```sh
+export FORGE_URL=https://forge.example.com
+export FORGE_ADMIN_TOKEN_FILE=~/.config/forge/token
+
+forge deploy me/shop                  # deploy the newest commit, show its output, fail if it fails
+forge apps
+forge logs shop -f
+forge secrets set shop API_KEY < key.txt
+forge rollback 41
+```
+
+`forge help` lists every command. The token is sent only over HTTPS or to your own machine, and output of apps cannot control your terminal.
+
 ## API reference
 
 All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent endpoints require `Authorization: Bearer` with the token of that agent; an agent only reaches its own ID and tasks.

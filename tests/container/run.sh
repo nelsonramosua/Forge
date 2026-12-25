@@ -30,7 +30,7 @@ units() {
 
 mkdir -p "${STAGE}/bin" "${STAGE}/ansible"
 cp "${ROOT_DIR}"/infra/ansible/files/* "${STAGE}/ansible/"
-cp "${ROOT_DIR}"/bin/forge-* "${STAGE}/bin/"
+cp "${ROOT_DIR}"/bin/forge "${ROOT_DIR}"/bin/forge-* "${STAGE}/bin/"
 cp "${ROOT_DIR}"/tests/container/* "${STAGE}/"
 units "${ROOT_DIR}" "${STAGE}/units"
 

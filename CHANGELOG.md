@@ -4,6 +4,10 @@
 
 Every app and build now has a network of its own. To upgrade from v2.0.0, follow "Upgrade" in `docs/operations.md`; the playbook prepares the workers.
 
+### Added
+
+- `forge`, a command line for the admin API: deploy, follow logs, stop, roll back, and manage secrets and repositories.
+
 ### Breaking changes
 
 - An app has to listen on `0.0.0.0:$PORT`. One that listens only on `127.0.0.1` fails its health check.

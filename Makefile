@@ -4,13 +4,15 @@ CARGO ?= cargo
 CFLAGS ?= -std=c11 -Wall -Wextra -Werror -O2
 PREFIX ?= /usr/local
 
-.PHONY: all test-agent fuzz-agent build build-control-plane build-worker test clean run-control-plane install install-control-plane install-worker
+.PHONY: all test-agent fuzz-agent build build-control-plane build-worker build-cli install-cli test clean run-control-plane install install-control-plane install-worker
 
 all: build
 
-build: build-control-plane build-worker
+build: build-control-plane build-worker build-cli
 
 build-control-plane: bin/forge-control-plane
+
+build-cli: bin/forge
 
 build-worker: bin/forge-exporter bin/forge-agent bin/forge-launcher
 
@@ -20,6 +22,10 @@ bin:
 bin/forge-control-plane: go.mod control-plane/cmd/forge-control-plane/main.go $(shell find control-plane -name '*.go')
 	mkdir -p bin
 	$(GO) build -trimpath -o $@ ./control-plane/cmd/forge-control-plane
+
+bin/forge: go.mod $(wildcard cmd/forge/*.go)
+	mkdir -p bin
+	$(GO) build -trimpath -o $@ ./cmd/forge
 
 bin/forge-exporter: go.mod cmd/forge-exporter/main.go
 	mkdir -p bin
@@ -60,6 +66,10 @@ install: install-control-plane install-worker
 install-control-plane: build-control-plane
 	install -d $(DESTDIR)$(PREFIX)/bin
 	install -m 0755 bin/forge-control-plane $(DESTDIR)$(PREFIX)/bin/forge-control-plane
+
+install-cli: build-cli
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -m 0755 bin/forge $(DESTDIR)$(PREFIX)/bin/forge
 
 install-worker: build-worker
 	install -d $(DESTDIR)$(PREFIX)/bin
