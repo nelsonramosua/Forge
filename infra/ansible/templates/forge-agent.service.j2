@@ -1,15 +1,14 @@
 [Unit]
 Description=Forge worker agent
-After=network-online.target
-Wants=network-online.target
+After=network-online.target forge-launcher.service
+Wants=network-online.target forge-launcher.service
 
 [Service]
 User=forge
 Group=forge
 Environment=FORGE_CONTROL_PLANE_URL={{ forge_control_plane_url }}
-Environment=FORGE_RUNNER_PATH=/usr/local/bin/forge-build-runner
 Environment=FORGE_METRICS_SOCKET=/run/forge-agent/metrics.sock
-Environment=FORGE_AGENT_APP_ROOT=/var/lib/forge-agent/apps
+Environment=FORGE_AGENT_APP_ROOT=/var/lib/forge-apps
 EnvironmentFile=-/etc/forge/agent.env
 ExecStart=/usr/local/bin/forge-agent
 Restart=always
@@ -22,7 +21,7 @@ PrivateTmp=true
 PrivateDevices=true
 ProtectHome=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/forge-agent /run/forge-agent /tmp
+ReadWritePaths=/var/lib/forge-agent /var/lib/forge-apps /run/forge-agent /tmp
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 IPAddressDeny=169.254.169.254/32

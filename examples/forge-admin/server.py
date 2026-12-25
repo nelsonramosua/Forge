@@ -34,31 +34,22 @@ FAILED_LOGINS: dict[str, dict[str, object]] = {}
 LOGIN_FAIL_LIMIT = 5
 LOGIN_FAIL_WINDOW_SECONDS = 60
 LOGIN_BLOCK_SECONDS = 900
-MAX_PROXY_BODY_BYTES = 1 << 20
+MAX_BODY_BYTES = 1 << 20
+# With this prefix, browsers refuse the cookie if another subdomain tries to set it.
+SESSION_COOKIE = "__Host-forge_session"
 TRUSTED_PROXY_IPS = set()
 
-for raw_ip in ("127.0.0.1", "::1", os.environ.get("FORGE_CONTROL_PLANE_PRIVATE_IP", "")):
-    raw_ip = raw_ip.strip()
-    if raw_ip:
-        try:
-            TRUSTED_PROXY_IPS.add(ip_address(raw_ip))
-        except ValueError:
-            pass
+# Loopback is not trusted: other apps on the same worker reach this one through it.
+for raw_ip in [
+    os.environ.get("FORGE_CONTROL_PLANE_PRIVATE_IP", ""),
+    urllib.parse.urlparse(CP_URL).hostname or "",
+    *os.environ.get("FORGE_TRUSTED_PROXY_IPS", "").split(","),
+]:
+    try:
+        TRUSTED_PROXY_IPS.add(ip_address(raw_ip.strip()))
+    except ValueError:
+        pass
 
-for raw_ip in os.environ.get("FORGE_TRUSTED_PROXY_IPS", "").split(","):
-    raw_ip = raw_ip.strip()
-    if raw_ip:
-        try:
-            TRUSTED_PROXY_IPS.add(ip_address(raw_ip))
-        except ValueError:
-            pass
-
-try:
-    cp_host = urllib.parse.urlparse(CP_URL).hostname or ""
-    if cp_host:
-        TRUSTED_PROXY_IPS.add(ip_address(cp_host))
-except ValueError:
-    pass
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
@@ -76,7 +67,39 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return
         super().do_GET()
 
+    def end_headers(self):
+        # A page of another app must not be able to frame the console and guide clicks into it.
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        super().end_headers()
+
+    def _reject_change(self) -> bool:
+        """Answers and returns True unless the request comes from the console's own pages. Apps share the console's site, so SameSite cookies do not stop them; browsers always send Origin with these methods."""
+        origin = urllib.parse.urlsplit(self.headers.get("Origin", ""))
+        host = self.headers.get("Host", "")
+        if not host or origin.scheme not in ("http", "https") or origin.netloc.lower() != host.lower():
+            self._send_json(403, {"error": "cross-origin request rejected"})
+            return True
+        length = self._body_length()
+        if length is None:
+            self._send_json(400, {"error": "invalid content length"})
+            return True
+        if length > MAX_BODY_BYTES:
+            self._send_json(413, {"error": "request too large"})
+            return True
+        if length > 0 and self.headers.get_content_type() != "application/json":
+            self._send_json(415, {"error": "content type must be application/json"})
+            return True
+        return False
+
+    def _body_length(self) -> int | None:
+        value = self.headers.get("Content-Length", "0")
+        return int(value) if value.isascii() and value.isdigit() else None
+
     def do_POST(self):
+        if self._reject_change():
+            return
         if self.path == "/login":
             self._handle_login()
             return
@@ -98,6 +121,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self._authenticated_proxy()
 
     def _authenticated_proxy(self):
+        if self._reject_change():
+            return
         if self.path.startswith("/api/") and self._check_session():
             self._proxy_api()
             return
@@ -108,13 +133,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if self._login_blocked(client):
             self._send_json(429, {"error": "too many failed login attempts"})
             return
-        length = int(self.headers.get("Content-Length", 0))
         try:
-            body = json.loads(self.rfile.read(length) or b"{}")
-        except json.JSONDecodeError:
+            body = json.loads(self.rfile.read(self._body_length() or 0) or b"{}")
+        except ValueError:
             self._send_json(400, {"error": "invalid json"})
             return
-        provided = str(body.get("password", ""))
+        provided = str(body.get("password", "")) if isinstance(body, dict) else ""
         expected = CONSOLE_PASSWORD.encode()
         provided_bytes = provided.encode()
         if len(provided_bytes) != len(expected) or not secrets.compare_digest(provided_bytes, expected):
@@ -130,7 +154,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header(
             "Set-Cookie",
-            "forge_session={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={}".format(
+            "{}={}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age={}".format(
+                SESSION_COOKIE,
                 session_cookie,
                 SESSION_TTL_SECONDS,
             ),
@@ -144,7 +169,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Set-Cookie", "forge_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0")
+        self.send_header("Set-Cookie", SESSION_COOKIE + "=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0")
         self.end_headers()
         self.wfile.write(data)
 
@@ -182,7 +207,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         raw = self.headers.get("Cookie", "")
         cookies = SimpleCookie()
         cookies.load(raw)
-        morsel = cookies.get("forge_session")
+        morsel = cookies.get(SESSION_COOKIE)
         return morsel.value if morsel else None
 
     def _client_ip(self) -> str:
@@ -193,10 +218,11 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return remote or "unknown"
         if remote_ip in TRUSTED_PROXY_IPS:
             forwarded_for = self.headers.get("X-Forwarded-For", "")
-            first = forwarded_for.split(",", 1)[0].strip()
-            if first:
+            # The proxy appends the address it saw, so earlier entries come from the client.
+            last = forwarded_for.rsplit(",", 1)[-1].strip()
+            if last:
                 try:
-                    return str(ip_address(first))
+                    return str(ip_address(last))
                 except ValueError:
                     pass
         return str(remote_ip)
@@ -223,11 +249,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
 
     def _proxy_api(self):
         url = CP_URL + self.path
-        length = int(self.headers.get("Content-Length", 0))
-        if length > MAX_PROXY_BODY_BYTES:
-            self._send_json(413, {"error": "request too large"})
-            return
-        body = self.rfile.read(length) if length > 0 else None
+        length = self._body_length() if self.command != "GET" else 0
+        body = self.rfile.read(length) if length else None
         headers = {"Authorization": "Bearer {}".format(ADMIN_TOKEN)}
         content_type = self.headers.get("Content-Type")
         if content_type:

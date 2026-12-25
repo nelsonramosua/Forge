@@ -1,18 +1,43 @@
 - name: Configure Forge control plane
   hosts: control_plane
   become: true
+  # Without this, a failure later in the play loses the restarts that changed files need.
+  force_handlers: true
   vars:
-    forge_user: forge
-    forge_source_dir: /opt/forge-src
-    forge_go_version: "1.26.2"
-    forge_go_root: /usr/local/go
+    forge_component: control-plane
+    forge_go_environment:
+      GOTOOLCHAIN: local
+      PATH: "{{ forge_go_root }}/bin:{{ ansible_env.PATH }}"
     forge_xcaddy_version: "v0.4.5"
     forge_caddy_version: "v2.11.2"
     forge_caddy_cloudflare_module_version: "v0.2.1"
     forge_base_domain: "{{ hostvars[inventory_hostname].forge_base_domain }}"
     forge_control_plane_private_ip: "{{ hostvars[inventory_hostname].forge_control_plane_private_ip }}"
   tasks:
-    - name: Install base packages and observability services
+    - name: Validate control-plane required configuration
+      ansible.builtin.assert:
+        that:
+          - vault_forge_master_key is defined
+          - vault_forge_master_key | length > 0
+          - vault_forge_agent_tokens is defined
+          - groups['workers'] | default([]) | length > 0
+          - groups['workers'] | default([]) | difference(vault_forge_agent_tokens.keys()) | length == 0
+          - vault_forge_agent_tokens.values() | map('length') | min >= 32
+          - vault_forge_agent_tokens.values() | unique | length == vault_forge_agent_tokens | length
+          - vault_forge_admin_token is defined
+          - vault_forge_admin_token | length > 0
+          - vault_forge_github_webhook_secret is defined
+          - vault_forge_github_webhook_secret | length > 0
+          - forge_allowed_repos is defined
+          - forge_allowed_repos | length > 0
+          - vault_forge_alert_webhook_url | default('') | length > 0 or forge_alerts_disabled | default(false) | bool
+        fail_msg: >-
+          Forge control-plane secrets, forge_allowed_repos, one distinct token per worker
+          in vault_forge_agent_tokens and vault_forge_alert_webhook_url must be configured
+          before deployment. To run without alerts, set forge_alerts_disabled to true.
+        success_msg: "Forge control-plane required configuration is present."
+
+    - name: Install base packages
       ansible.builtin.apt:
         name:
           - apt-transport-https
@@ -24,8 +49,6 @@
           - git
           - gnupg
           - make
-          - prometheus
-          - prometheus-alertmanager
           - python3
           - python3-pip
           - python3-venv
@@ -35,40 +58,34 @@
         state: present
         update_cache: true
 
-    - name: Create swapfile when no swap is active
-      ansible.builtin.command:
-        cmd: fallocate -l 1G /swapfile
-        creates: /swapfile
-      register: forge_swapfile
+    - name: Set up swap
+      ansible.builtin.include_tasks: tasks/swap.yml
       when: ansible_swaptotal_mb | int == 0
 
-    - name: Secure swapfile permissions
-      ansible.builtin.file:
-        path: /swapfile
+    # Written before the packages, whose services start at once and listen on every address by default.
+    - name: Bind monitoring to loopback
+      ansible.builtin.copy:
+        content: |
+          ARGS="{{ item.args }}"
+        dest: "/etc/default/{{ item.name }}"
         owner: root
         group: root
-        mode: "0600"
-      when: ansible_swaptotal_mb | int == 0
+        mode: "0644"
+      loop:
+        - { name: prometheus, args: "--web.listen-address=127.0.0.1:9090" }
+        - { name: prometheus-alertmanager, args: "--web.listen-address=127.0.0.1:9093 --cluster.listen-address=" }
+      notify:
+        - Restart prometheus
+        - Restart alertmanager
 
-    - name: Format swapfile
-      ansible.builtin.command:
-        cmd: mkswap /swapfile
-      when:
-        - ansible_swaptotal_mb | int == 0
-        - forge_swapfile.changed
-
-    - name: Enable swapfile
-      ansible.builtin.command:
-        cmd: swapon /swapfile
-      changed_when: true
-      when: ansible_swaptotal_mb | int == 0
-
-    - name: Persist swapfile
-      ansible.builtin.lineinfile:
-        path: /etc/fstab
-        line: /swapfile none swap sw 0 0
+    # The recommended node exporter would listen on every address.
+    - name: Install monitoring services
+      ansible.builtin.apt:
+        name:
+          - prometheus
+          - prometheus-alertmanager
         state: present
-      when: ansible_swaptotal_mb | int == 0
+        install_recommends: false
 
     - name: Create apt keyring directory
       ansible.builtin.file:
@@ -108,6 +125,9 @@
         state: present
         update_cache: true
 
+    - name: Install Go toolchain
+      ansible.builtin.include_tasks: tasks/install-go.yml
+
     - name: Validate Cloudflare DNS-01 token when enabled
       ansible.builtin.assert:
         that:
@@ -128,8 +148,7 @@
     - name: Install xcaddy builder
       ansible.builtin.command:
         cmd: "{{ forge_go_root }}/bin/go install github.com/caddyserver/xcaddy/cmd/xcaddy@{{ forge_xcaddy_version }}"
-      environment:
-        GOTOOLCHAIN: local
+      environment: "{{ forge_go_environment }}"
       when:
         - forge_caddy_dns_cloudflare_enabled | bool
         - caddy_module_list.rc != 0 or "dns.providers.cloudflare" not in caddy_module_list.stdout
@@ -137,8 +156,12 @@
 
     - name: Build Caddy with Cloudflare DNS module
       ansible.builtin.command:
-        cmd: "/root/go/bin/xcaddy build {{ forge_caddy_version }} --with github.com/caddy-dns/cloudflare@{{ forge_caddy_cloudflare_module_version }} --output /usr/bin/caddy"
-        chdir: /tmp
+        cmd: >-
+          /root/go/bin/xcaddy build {{ forge_caddy_version }}
+          --with github.com/caddy-dns/cloudflare@{{ forge_caddy_cloudflare_module_version }}
+          --output /usr/bin/caddy
+        chdir: /root
+      environment: "{{ forge_go_environment }}"
       when:
         - forge_caddy_dns_cloudflare_enabled | bool
         - caddy_module_list.rc != 0 or "dns.providers.cloudflare" not in caddy_module_list.stdout
@@ -153,18 +176,32 @@
         group: root
         mode: "0755"
 
+    # An Environment= line would be readable by every user through systemctl show.
+    - name: Install the Cloudflare token
+      ansible.builtin.copy:
+        content: "CF_API_TOKEN={{ vault_cloudflare_api_token }}\n"
+        dest: /etc/caddy/cloudflare.env
+        owner: root
+        group: root
+        mode: "0600"
+      when: forge_caddy_dns_cloudflare_enabled | bool
+      notify: Reload caddy
+      no_log: true
+
+    - name: Remove an unused Cloudflare token
+      ansible.builtin.file:
+        path: /etc/caddy/cloudflare.env
+        state: absent
+      when: not forge_caddy_dns_cloudflare_enabled | bool
+
     - name: Install caddy systemd override
       ansible.builtin.template:
         src: caddy.override.conf.j2
         dest: /etc/systemd/system/caddy.service.d/override.conf
         owner: root
         group: root
-        mode: "0600"
-      notify: Reload caddy
-      no_log: true
-
-    - name: Install Go toolchain
-      ansible.builtin.include_tasks: tasks/install-go.yml
+        mode: "0644"
+      notify: Restart caddy
 
     - name: Create forge user
       ansible.builtin.user:
@@ -172,6 +209,9 @@
         system: true
         create_home: true
         home: /var/lib/forge
+
+    - name: Prepare the data volume
+      ansible.builtin.include_tasks: tasks/data-volume.yml
 
     - name: Create control-plane directories
       ansible.builtin.file:
@@ -183,74 +223,67 @@
       loop:
         - { path: /var/lib/forge }
         - { path: /var/lib/forge/work }
-        - { path: /etc/forge, owner: root, group: root, mode: "0750" }
-        - { path: "{{ forge_source_dir }}", owner: root, group: root, mode: "0755" }
+        - { path: /etc/forge, owner: root, mode: "0750" } # The service reads agents.json itself.
+        - { path: /var/backups/forge, mode: "0700" }
         - { path: /var/lib/grafana/dashboards, owner: grafana, group: grafana, mode: "0755" }
 
-    - name: Build local source archive
-      ansible.builtin.command:
-        cmd: >
-          tar
-          --exclude=.git
-          --exclude=bin
-          --exclude=data
-          --exclude=.terraform
-          --exclude=terraform.tfstate
-          --exclude=terraform.tfstate.backup
-          --exclude=infra/ansible/group_vars/all/vault.yml
-          -czf /tmp/forge-src.tar.gz
-          -C {{ playbook_dir }}/../.. .
-      delegate_to: localhost
-      become: false
-      changed_when: true
+    - name: Build the control plane
+      ansible.builtin.include_tasks: tasks/release.yml
 
-    - name: Upload source archive
+    - name: Install the backup job
       ansible.builtin.copy:
-        src: /tmp/forge-src.tar.gz
-        dest: /tmp/forge-src.tar.gz
-        mode: "0644"
+        src: "{{ item.name }}"
+        dest: "{{ item.dir }}/{{ item.name }}"
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - { name: forge-backup, dir: /usr/local/bin, mode: "0755" }
+        - { name: forge-backup.service, dir: /etc/systemd/system, mode: "0644" }
+        - { name: forge-backup.timer, dir: /etc/systemd/system, mode: "0644" }
 
-    - name: Unpack Forge source
-      ansible.builtin.unarchive:
-        src: /tmp/forge-src.tar.gz
-        dest: "{{ forge_source_dir }}"
+    - name: Compare the installed control plane with the build
+      ansible.builtin.command:
+        cmd: "cmp {{ forge_source_dir }}/bin/forge-control-plane /usr/local/bin/forge-control-plane"
+      register: forge_same_binary
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Look for a database
+      ansible.builtin.stat:
+        path: /var/lib/forge/forge.db
+      register: forge_database
+
+    # A new version may migrate the database, and an older one refuses to open it afterwards.
+    - name: Back up the database before an update
+      ansible.builtin.systemd:
+        name: forge-backup.service
+        state: started
+        daemon_reload: true
+      when:
+        - forge_database.stat.exists
+        - forge_same_binary.rc != 0
+
+    - name: Install the control plane
+      ansible.builtin.copy:
+        src: "{{ forge_source_dir }}/bin/forge-control-plane"
+        dest: /usr/local/bin/forge-control-plane
         remote_src: true
         owner: root
         group: root
-
-    - name: Build Forge binaries on remote host
-      ansible.builtin.command:
-        cmd: make clean build GO={{ forge_go_root }}/bin/go
-        chdir: "{{ forge_source_dir }}"
-      environment:
-        GOTOOLCHAIN: local
-      changed_when: true
-
-    - name: Install Forge binaries
-      ansible.builtin.command:
-        cmd: make install PREFIX=/usr/local GO={{ forge_go_root }}/bin/go
-        chdir: "{{ forge_source_dir }}"
-      environment:
-        GOTOOLCHAIN: local
-      changed_when: true
+        mode: "0755"
       notify: Restart forge-control-plane
 
-    - name: Validate control-plane required configuration
-      ansible.builtin.assert:
-        that:
-          - vault_forge_master_key is defined
-          - vault_forge_master_key | length > 0
-          - vault_forge_agent_token is defined
-          - vault_forge_agent_token | length > 0
-          - vault_forge_admin_token is defined
-          - vault_forge_admin_token | length > 0
-          - vault_forge_github_webhook_secret is defined
-          - vault_forge_github_webhook_secret | length > 0
-          - forge_allowed_repos is defined
-          - forge_allowed_repos | length > 0
-        fail_msg: "Forge control-plane secrets and forge_allowed_repos must be configured before deployment."
-        success_msg: "Forge control-plane required configuration is present."
+    - name: Install the agent registry
+      ansible.builtin.template:
+        src: agents.json.j2
+        dest: /etc/forge/agents.json
+        owner: root
+        group: "{{ forge_user }}"
+        mode: "0640"
       no_log: true
+      notify: Restart forge-control-plane
 
     - name: Install control-plane environment file
       ansible.builtin.template:
@@ -279,15 +312,6 @@
         - Reload caddy
         - Restart forge-control-plane
 
-    - name: Install Prometheus config
-      ansible.builtin.template:
-        src: prometheus.yml.j2
-        dest: /etc/prometheus/prometheus.yml
-        owner: root
-        group: root
-        mode: "0644"
-      notify: Restart prometheus
-
     - name: Install Prometheus alerts
       ansible.builtin.copy:
         src: ../../observability/alerts.yml
@@ -295,6 +319,17 @@
         owner: root
         group: root
         mode: "0644"
+        validate: promtool check rules %s
+      notify: Restart prometheus
+
+    - name: Install Prometheus config
+      ansible.builtin.template:
+        src: prometheus.yml.j2
+        dest: /etc/prometheus/prometheus.yml
+        owner: root
+        group: root
+        mode: "0644"
+        validate: promtool check config %s
       notify: Restart prometheus
 
     - name: Install Alertmanager config
@@ -302,8 +337,10 @@
         src: alertmanager.yml.j2
         dest: /etc/prometheus/alertmanager.yml
         owner: root
-        group: root
-        mode: "0644"
+        group: prometheus
+        mode: "0640"
+        validate: amtool check-config %s
+      no_log: true
       notify: Restart alertmanager
 
     - name: Install Grafana datasource provisioning
@@ -342,6 +379,7 @@
       loop:
         - caddy
         - forge-control-plane
+        - forge-backup.timer
         - prometheus
         - prometheus-alertmanager
         - grafana-server
@@ -358,6 +396,18 @@
       retries: 30
       delay: 2
       until: forge_health.status == 200
+
+    - name: Look for backups
+      ansible.builtin.find:
+        paths: /var/backups/forge
+        patterns: forge-*.db.gz
+      register: forge_backups
+
+    - name: Take the first backup
+      ansible.builtin.systemd:
+        name: forge-backup.service
+        state: started
+      when: forge_backups.matched == 0
 
     - name: Wait for Grafana API
       ansible.builtin.uri:
@@ -391,6 +441,12 @@
         state: "{{ 'restarted' if forge_caddy_dns_cloudflare_enabled | bool else 'reloaded' }}"
         daemon_reload: true
 
+    - name: Restart caddy
+      ansible.builtin.systemd:
+        name: caddy
+        state: restarted
+        daemon_reload: true
+
     - name: Restart forge-control-plane
       ansible.builtin.systemd:
         name: forge-control-plane
@@ -415,14 +471,16 @@
 - name: Configure Forge workers
   hosts: workers
   become: true
+  force_handlers: true
   vars:
-    forge_user: forge
-    forge_source_dir: /opt/forge-src
-    forge_go_version: "1.26.2"
-    forge_go_root: /usr/local/go
+    forge_component: worker
     forge_control_plane_url: "{{ hostvars[inventory_hostname].forge_control_plane_url }}"
-    forge_agent_address: "{{ hostvars[inventory_hostname].forge_agent_address }}"
   tasks:
+    - name: Check the kernel
+      ansible.builtin.assert:
+        that: ansible_kernel is version('6.5', '>=')
+        fail_msg: "forge-launcher needs Linux 6.5 or newer, this is {{ ansible_kernel }}. On Ubuntu 22.04 install linux-generic-hwe-22.04 and reboot."
+
     - name: Install worker packages
       ansible.builtin.apt:
         name:
@@ -437,42 +495,12 @@
           - rsync
           - sqlite3
           - tar
+          - xz-utils
         state: present
         update_cache: true
 
-    - name: Create swapfile when no swap is active
-      ansible.builtin.command:
-        cmd: fallocate -l 1G /swapfile
-        creates: /swapfile
-      register: forge_swapfile
-      when: ansible_swaptotal_mb | int == 0
-
-    - name: Secure swapfile permissions
-      ansible.builtin.file:
-        path: /swapfile
-        owner: root
-        group: root
-        mode: "0600"
-      when: ansible_swaptotal_mb | int == 0
-
-    - name: Format swapfile
-      ansible.builtin.command:
-        cmd: mkswap /swapfile
-      when:
-        - ansible_swaptotal_mb | int == 0
-        - forge_swapfile.changed
-
-    - name: Enable swapfile
-      ansible.builtin.command:
-        cmd: swapon /swapfile
-      changed_when: true
-      when: ansible_swaptotal_mb | int == 0
-
-    - name: Persist swapfile
-      ansible.builtin.lineinfile:
-        path: /etc/fstab
-        line: /swapfile none swap sw 0 0
-        state: present
+    - name: Set up swap
+      ansible.builtin.include_tasks: tasks/swap.yml
       when: ansible_swaptotal_mb | int == 0
 
     - name: Create forge user
@@ -491,62 +519,40 @@
         mode: "{{ item.mode | default('0755') }}"
       loop:
         - { path: /var/lib/forge-agent }
-        - { path: /var/lib/forge-agent/apps }
         - { path: /etc/forge, owner: root, group: root, mode: "0750" }
-        - { path: "{{ forge_source_dir }}", owner: root, group: root, mode: "0755" }
 
     - name: Install Go toolchain
       ansible.builtin.include_tasks: tasks/install-go.yml
 
-    - name: Build local source archive
-      ansible.builtin.command:
-        cmd: >
-          tar
-          --exclude=.git
-          --exclude=bin
-          --exclude=data
-          --exclude=.terraform
-          --exclude=terraform.tfstate
-          --exclude=terraform.tfstate.backup
-          --exclude=infra/ansible/group_vars/all/vault.yml
-          -czf /tmp/forge-src.tar.gz
-          -C {{ playbook_dir }}/../.. .
-      delegate_to: localhost
-      become: false
-      changed_when: true
+    - name: Install Rust toolchain
+      ansible.builtin.include_tasks: tasks/install-rust.yml
 
-    - name: Upload source archive
+    - name: Build the worker
+      ansible.builtin.include_tasks: tasks/release.yml
+
+    # A service restarts only if its binary differs, because restarting the launcher stops every app.
+    - name: Install the worker binaries
       ansible.builtin.copy:
-        src: /tmp/forge-src.tar.gz
-        dest: /tmp/forge-src.tar.gz
-        mode: "0644"
-
-    - name: Unpack Forge source
-      ansible.builtin.unarchive:
-        src: /tmp/forge-src.tar.gz
-        dest: "{{ forge_source_dir }}"
+        src: "{{ forge_source_dir }}/bin/{{ item }}"
+        dest: "/usr/local/bin/{{ item }}"
         remote_src: true
         owner: root
         group: root
+        mode: "0755"
+      loop:
+        - forge-launcher
+        - forge-agent
+        - forge-exporter
+      notify: "Restart {{ item }}"
 
-    - name: Build Forge binaries on remote host
-      ansible.builtin.command:
-        cmd: make clean build GO={{ forge_go_root }}/bin/go
-        chdir: "{{ forge_source_dir }}"
-      environment:
-        GOTOOLCHAIN: local
-      changed_when: true
-
-    - name: Install Forge binaries
-      ansible.builtin.command:
-        cmd: make install PREFIX=/usr/local GO={{ forge_go_root }}/bin/go
-        chdir: "{{ forge_source_dir }}"
-      environment:
-        GOTOOLCHAIN: local
-      changed_when: true
-      notify:
-        - Restart forge-agent
-        - Restart forge-exporter
+    - name: Install launcher unit
+      ansible.builtin.copy:
+        src: ../../launcher/forge-launcher.service
+        dest: /etc/systemd/system/forge-launcher.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart forge-launcher
 
     - name: Install agent environment file
       ansible.builtin.template:
@@ -578,10 +584,18 @@
         state: started
         daemon_reload: true
       loop:
+        - forge-launcher
         - forge-agent
         - forge-exporter
 
+  # Handlers run in this order.
   handlers:
+    - name: Restart forge-launcher
+      ansible.builtin.systemd:
+        name: forge-launcher
+        state: restarted
+        daemon_reload: true
+
     - name: Restart forge-agent
       ansible.builtin.systemd:
         name: forge-agent

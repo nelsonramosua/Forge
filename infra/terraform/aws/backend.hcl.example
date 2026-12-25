@@ -1,0 +1,6 @@
+# Copy to backend.hcl. The drift check in GitHub Actions uses these names and creates the bucket and the table when they are missing.
+bucket         = "forge-terraform-state-YOUR_ACCOUNT_ID"
+key            = "aws/terraform.tfstate"
+region         = "eu-west-1"
+encrypt        = true
+dynamodb_table = "terraform-locks"

@@ -6,4 +6,7 @@ route:
 
 receivers:
   - name: default
-    webhook_configs: []
+{% if not forge_alerts_disabled | bool %}
+    webhook_configs:
+      - url: {{ vault_forge_alert_webhook_url | to_json }}
+{% endif %}

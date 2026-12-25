@@ -15,15 +15,19 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"forge/control-plane/internal/config"
@@ -39,6 +43,16 @@ type Server struct {
 	vault *vault.Vault
 	proxy *proxy.Caddy
 	hub   *eventHub
+
+	// stopping ends long requests when the control plane shuts down.
+	stopping <-chan struct{}
+	// probes counts the failed health probes in a row of each running deployment.
+	probesMu sync.Mutex
+	probes   map[int64]int
+	// routesStale is set while Caddy does not have the current routes.
+	routesStale atomic.Bool
+	// failures counts failed deployments for the alert. A gauge would also change when one is retried.
+	failures atomic.Int64
 }
 
 //go:embed static/index.html
@@ -47,113 +61,54 @@ var landingPageHTML []byte
 //go:embed static/site.webmanifest static/forgeLogos/*
 var landingStaticFiles embed.FS
 
-const (
-	deploymentReconcileInterval = 30 * time.Second
-	deploymentRetryBaseDelay    = 30 * time.Second
-	deploymentRetryMaxDelay     = 15 * time.Minute
-	deploymentRetryMaxAttempts  = 3
-	manualDeployCloneTimeout    = 20 * time.Second
-	deploymentPortProbeTimeout  = 200 * time.Millisecond
-)
+const manualDeployCloneTimeout = 20 * time.Second
 
 func New(cfg config.Config, st *store.Store, vt *vault.Vault) *Server {
 	return &Server{
-		cfg:   cfg,
-		store: st,
-		vault: vt,
-		proxy: proxy.NewCaddy(cfg.CaddyAdminURL),
-		hub:   newEventHub(),
+		cfg:    cfg,
+		store:  st,
+		vault:  vt,
+		proxy:  proxy.NewCaddy(cfg.CaddyAdminURL),
+		hub:    newEventHub(),
+		probes: make(map[int64]int),
 	}
 }
 
+// Run serves the API and runs the control loop until ctx ends. It returns only after open requests and the loop have finished, so that the caller can close the store.
 func (s *Server) Run(ctx context.Context) error {
 	if err := os.MkdirAll(s.cfg.WorkDir, 0750); err != nil {
 		return err
 	}
-	go s.syncRunningRoutesWithRetry(ctx)
-	go s.schedulerLoop(ctx)
-
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	s.stopping = ctx.Done()
 	httpServer := &http.Server{
 		Addr:              s.cfg.Addr,
 		Handler:           s.routes(ctx),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	go func() { // #nosec G118 -- shutdown needs a fresh deadline after the parent context is canceled.
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = httpServer.Shutdown(shutdownCtx)
+	loop := make(chan struct{})
+	go func() {
+		defer close(loop)
+		s.schedulerLoop(ctx)
 	}()
-
+	served := make(chan error, 1)
+	go func() { served <- httpServer.ListenAndServe() }()
 	log.Printf("forge control plane listening on %s", s.cfg.Addr)
-	err := httpServer.ListenAndServe()
-	if err == http.ErrServerClosed {
-		return nil
+
+	var err error
+	select {
+	case err = <-served:
+		cancel()
+	case <-ctx.Done():
+		shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelShutdown()
+		if err := httpServer.Shutdown(shutdownCtx); err != nil {
+			log.Printf("some requests did not finish before the shutdown: %v", err)
+		}
 	}
+	<-loop
 	return err
-}
-
-func (s *Server) syncRunningRoutesWithRetry(ctx context.Context) {
-	for attempt := 1; attempt <= 5; attempt++ {
-		if err := s.syncRunningRoutes(ctx); err != nil {
-			log.Printf("caddy route sync failed on attempt %d: %v", attempt, err)
-		} else {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(2 * time.Second):
-		}
-	}
-}
-
-func (s *Server) syncRunningRoutes(ctx context.Context) error {
-	if !s.proxy.Enabled() {
-		return nil
-	}
-	deployments, err := s.store.LatestDeploymentPerApp(ctx)
-	if err != nil {
-		return err
-	}
-	runningDeployments, err := s.store.LatestRunningDeploymentPerApp(ctx)
-	if err != nil {
-		return err
-	}
-	runningByApp := make(map[string]store.Deployment, len(runningDeployments))
-	for _, deployment := range runningDeployments {
-		runningByApp[deployment.AppName] = deployment
-	}
-	for _, deployment := range deployments {
-		activeDeployment, ok := runningByApp[deployment.AppName]
-		if !ok {
-			if err := s.proxy.DeleteRoute(ctx, deployment.AppName); err != nil {
-				return err
-			}
-			continue
-		}
-		if activeDeployment.AssignedAgentID == "" || activeDeployment.TargetPort <= 0 || activeDeployment.Host == "" {
-			if err := s.proxy.DeleteRoute(ctx, deployment.AppName); err != nil {
-				return err
-			}
-			continue
-		}
-		agent, ok, err := s.store.GetAgent(ctx, activeDeployment.AssignedAgentID)
-		if err != nil {
-			return err
-		}
-		if !ok || agent.Address == "" {
-			if err := s.proxy.DeleteRoute(ctx, deployment.AppName); err != nil {
-				return err
-			}
-			continue
-		}
-		dial := fmt.Sprintf("%s:%d", agent.Address, activeDeployment.TargetPort)
-		if err := s.proxy.EnsureRoute(ctx, activeDeployment.AppName, activeDeployment.Host, dial); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func (s *Server) routes(ctx context.Context) http.Handler {
@@ -317,9 +272,9 @@ func (s *Server) handleManualDeploymentCreate(w http.ResponseWriter, r *http.Req
 		return
 	}
 	repoURL := "https://github.com/" + repoFullName + ".git"
-	deployment, err := s.createDeploymentFromRepo(r.Context(), repoURL, repoFullName, branch, commit, manualDeployCloneTimeout)
+	deployment, err := s.createDeploymentFromRepo(r.Context(), deploymentRequest{repoURL: repoURL, repoFullName: repoFullName, branch: branch, commit: commit, timeout: manualDeployCloneTimeout})
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
+		writeDeploymentError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, toDeploymentView(deployment))
@@ -420,73 +375,50 @@ func (s *Server) handleDeploymentRollback(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "source deployment repo url is not supported"})
 		return
 	}
-	deployment, err := s.createDeploymentFromRepo(r.Context(), source.RepoURL, repoFullName, source.Branch, source.CommitSHA, manualDeployCloneTimeout)
+	deployment, err := s.createDeploymentFromRepo(r.Context(), deploymentRequest{repoURL: source.RepoURL, repoFullName: repoFullName, branch: source.Branch, commit: source.CommitSHA, timeout: manualDeployCloneTimeout})
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
+		writeDeploymentError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, toDeploymentView(deployment))
 }
 
 func (s *Server) handleDeploymentRetry(w http.ResponseWriter, r *http.Request, deploymentID int64) {
-	if err := s.store.RetryDeployment(r.Context(), deploymentID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			http.NotFound(w, r)
-			return
-		}
-		writeError(w, http.StatusConflict, err)
-		return
-	}
-	deployment, ok, err := s.store.GetDeployment(r.Context(), deploymentID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if !ok {
+	changed, err := s.store.RetryDeployment(r.Context(), deploymentID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
 		http.NotFound(w, r)
-		return
+	case errors.Is(err, store.ErrWrongState), errors.Is(err, store.ErrStopPending), errors.Is(err, store.ErrNotNewest):
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, err)
+	default:
+		s.announce(r.Context(), changed)
+		writeJSON(w, http.StatusOK, map[string]interface{}{"status": "queued", "deployment_id": deploymentID})
 	}
-	s.hub.publish("deployment", map[string]interface{}{"id": deployment.ID, "status": "pending"})
-	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "queued", "deployment_id": deployment.ID})
 }
 
+// handleDeploymentCancel stops a deployment in any state. It answers 202 while the agent still has to confirm.
 func (s *Server) handleDeploymentCancel(w http.ResponseWriter, r *http.Request, deploymentID int64) {
 	if r.Method != http.MethodDelete {
 		methodNotAllowed(w)
 		return
 	}
-	deployment, ok, err := s.store.GetDeployment(r.Context(), deploymentID)
+	deployment, changed, err := s.store.StopDeployment(r.Context(), deploymentID)
+	if errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if !ok {
-		http.NotFound(w, r)
-		return
+	s.announce(r.Context(), changed)
+	status := http.StatusOK
+	if deployment.Status == "stopping" {
+		status = http.StatusAccepted
 	}
-	switch deployment.Status {
-	case "pending", "building", "deploying":
-		if err := s.store.CancelTasksForDeployment(r.Context(), deployment.ID); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		if err := s.markDeploymentFailed(r.Context(), deployment, "deployment canceled", false); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]interface{}{"status": "canceled", "deployment_id": deployment.ID})
-	case "running":
-		if err := s.enqueueStopTask(r.Context(), deployment); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		s.hub.publish("deployment", map[string]interface{}{"id": deployment.ID, "status": "stopping"})
-		writeJSON(w, http.StatusAccepted, map[string]interface{}{"status": "stopping", "deployment_id": deployment.ID})
-	case "stopping", "stopped", "failed":
-		writeJSON(w, http.StatusOK, map[string]interface{}{"status": deployment.Status, "deployment_id": deployment.ID})
-	default:
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "deployment cannot be canceled in current state"})
-	}
+	writeJSON(w, status, map[string]interface{}{"status": deployment.Status, "deployment_id": deployment.ID})
 }
 
 func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
@@ -601,7 +533,7 @@ func (s *Server) handleRepoSubroutes(w http.ResponseWriter, r *http.Request) {
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/repos/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
-	if len(parts) != 2 && (len(parts) != 3 || parts[2] != "credential") {
+	if len(parts) != 2 && (len(parts) != 3 || (parts[2] != "credential" && parts[2] != "webhook-secret")) {
 		http.NotFound(w, r)
 		return
 	}
@@ -638,6 +570,15 @@ func (s *Server) handleRepoSubroutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+		return
+	}
+	if parts[2] == "webhook-secret" {
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, map[string]string{"repo": repoFullName, "secret": s.webhookSecret(repoFullName)})
 		return
 	}
 	switch r.Method {
@@ -722,6 +663,8 @@ func (s *Server) handleRepoCredentialPut(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *Server) handleTLSAsk(w http.ResponseWriter, r *http.Request) {
+	// Caddy calls this during On-Demand TLS. Only the base domain and hosts with
+	// running deployments are allowed to receive certificates.
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w)
 		return
@@ -758,12 +701,17 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w)
 		return
 	}
+	// Webhook bodies are bounded before signature verification so a public
+	// endpoint cannot force unbounded memory growth.
 	body, err := io.ReadAll(io.LimitReader(r.Body, 4<<20))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if !verifyGitHubSignature(body, s.cfg.WebhookSecret, r.Header.Get("X-Hub-Signature-256")) {
+	// The repository named in the body only selects the secret. Nothing else is used before the signature matches.
+	var payload githubPushPayload
+	parseErr := json.Unmarshal(body, &payload)
+	if !verifyGitHubSignature(body, s.webhookSecret(payload.Repository.FullName), r.Header.Get("X-Hub-Signature-256")) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid github signature"})
 		return
 	}
@@ -777,9 +725,8 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var payload githubPushPayload
-	if err := json.Unmarshal(body, &payload); err != nil {
-		writeError(w, http.StatusBadRequest, err)
+	if parseErr != nil {
+		writeError(w, http.StatusBadRequest, parseErr)
 		return
 	}
 	if !validCommitSHA(payload.After) {
@@ -814,36 +761,24 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	appConfig, resolvedCommit, err := s.cloneAndParseForgeYAML(r.Context(), repoURL, repoFullName, branch, payload.After)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err)
-		return
-	}
-	subdomain := sanitizeHost(appConfig.Name)
-	if err := s.validateReservedSubdomain(subdomain, repoFullName, appConfig.Name); err != nil {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
-		return
-	}
-	configJSON, err := json.Marshal(appConfig)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-
-	deployment, err := s.store.CreateDeployment(r.Context(), store.Deployment{
-		AppName:    appConfig.Name,
-		RepoURL:    repoURL,
-		CommitSHA:  resolvedCommit,
-		Branch:     branch,
-		Status:     "pending",
-		ConfigJSON: string(configJSON),
-		Host:       subdomain + "." + strings.TrimPrefix(s.cfg.BaseDomain, "."),
+	digest := sha256.Sum256(body)
+	deployment, err := s.createDeploymentFromRepo(r.Context(), deploymentRequest{
+		repoURL:      repoURL,
+		repoFullName: repoFullName,
+		branch:       branch,
+		commit:       payload.After,
+		tipOnly:      true,
+		delivery:     hex.EncodeToString(digest[:]),
+		timeout:      2 * time.Minute,
 	})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
+	if errors.Is(err, errNotBranchTip) || errors.Is(err, store.ErrAlreadyDelivered) {
+		writeJSON(w, http.StatusAccepted, map[string]string{"status": "ignored", "reason": err.Error()})
 		return
 	}
-	s.hub.publish("deployment", deployment)
+	if err != nil {
+		writeDeploymentError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusAccepted, deployment)
 }
 
@@ -852,7 +787,8 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w)
 		return
 	}
-	if !s.authorizeAgent(w, r) {
+	agent, ok := s.authorizeAgent(w, r)
+	if !ok {
 		return
 	}
 	var req agentRegisterRequest
@@ -860,26 +796,19 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	if req.ID == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "agent id is required"})
+	if req.ID != agent.ID {
+		writeAgentMismatch(w)
 		return
 	}
-	address := req.Address
-	if address == "" {
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err == nil {
-			address = host
-		}
-	}
-	err := s.store.UpsertAgent(r.Context(), store.Agent{
-		ID:             req.ID,
+	reported := limitToEnrolment(store.Agent{
+		ID:             agent.ID,
 		Hostname:       req.Hostname,
-		Address:        address,
 		CPUCapacity:    req.CPUCapacity,
 		MemoryCapacity: req.MemoryCapacity,
 		CPUUsed:        req.CPUUsed,
 		MemoryUsed:     req.MemoryUsed,
-	})
+	}, agent)
+	err := s.store.UpsertAgent(r.Context(), reported)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
@@ -888,11 +817,16 @@ func (s *Server) handleAgentRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAgentSubroutes(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeAgent(w, r) {
+	agent, ok := s.authorizeAgent(w, r)
+	if !ok {
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/agents/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if parts[0] != agent.ID {
+		writeAgentMismatch(w)
+		return
+	}
 	if len(parts) == 4 && parts[1] == "tasks" && parts[3] == "repo-credential" {
 		taskID, err := strconv.ParseInt(parts[2], 10, 64)
 		if err != nil {
@@ -922,6 +856,7 @@ func (s *Server) handleAgentRepoCredential(w http.ResponseWriter, r *http.Reques
 		methodNotAllowed(w)
 		return
 	}
+	// Credentials are task-scoped and should never be cached by an intermediary.
 	w.Header().Set("Cache-Control", "no-store")
 	task, ok, err := s.store.GetTask(r.Context(), taskID)
 	if err != nil {
@@ -932,7 +867,7 @@ func (s *Server) handleAgentRepoCredential(w http.ResponseWriter, r *http.Reques
 		http.NotFound(w, r)
 		return
 	}
-	if task.AgentID != agentID || task.Status != "in_progress" || (task.Type != "build" && task.Type != "run") || taskAction(task.PayloadJSON) == "stop" {
+	if task.AgentID != agentID || task.Status != "in_progress" || (task.Type != "build" && task.Type != "run") || task.Action() == "stop" {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "credential is not available for this task"})
 		return
 	}
@@ -975,15 +910,16 @@ func (s *Server) handleAgentHeartbeat(w http.ResponseWriter, r *http.Request, ag
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	address := req.Address
-	if address == "" {
-		host, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err == nil {
-			address = host
-		}
+	known, err := s.store.UpdateAgentHeartbeat(r.Context(), agentID, max(req.CPUUsed, 0), max(req.MemoryUsed, 0))
+	if err == nil && known && req.TaskID > 0 {
+		err = s.store.RenewLease(r.Context(), agentID, req.TaskID)
 	}
-	if err := s.store.UpdateAgentHeartbeat(r.Context(), agentID, address, req.CPUUsed, req.MemoryUsed); err != nil {
+	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	if !known {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "agent is not registered"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -994,6 +930,13 @@ func (s *Server) handleAgentTasks(w http.ResponseWriter, r *http.Request, agentI
 		methodNotAllowed(w)
 		return
 	}
+	// An agent asks for work only when it has none, so whatever it had started before is lost.
+	changed, err := s.store.RecoverAgentTasks(r.Context(), agentID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	s.announce(r.Context(), changed)
 	deadline := time.Now().Add(s.cfg.TaskPollTimeout)
 	for {
 		task, err := s.store.ClaimNextTask(r.Context(), agentID)
@@ -1002,10 +945,17 @@ func (s *Server) handleAgentTasks(w http.ResponseWriter, r *http.Request, agentI
 			return
 		}
 		if task != nil {
-			var payload map[string]interface{}
-			if err := json.Unmarshal([]byte(task.PayloadJSON), &payload); err != nil {
-				writeError(w, http.StatusInternalServerError, err)
-				return
+			payload, err := s.claimedPayload(r.Context(), task)
+			if err != nil {
+				log.Printf("task %d cannot be delivered: %q", task.ID, err.Error()) // #nosec G706 -- %q escapes line breaks.
+				// Fail it now instead of letting its lease expire.
+				changed, err := s.store.FinishTask(r.Context(), task.ID, store.Outcome{Message: err.Error(), RequestID: fmt.Sprintf("task-%d", task.ID)})
+				if err != nil && !errors.Is(err, store.ErrTaskAlreadyCompleted) {
+					writeError(w, http.StatusInternalServerError, err)
+					return
+				}
+				s.announce(r.Context(), changed)
+				continue
 			}
 			requestID := taskRequestID(task.PayloadJSON)
 			if requestID == "" {
@@ -1032,13 +982,17 @@ func (s *Server) handleAgentTasks(w http.ResponseWriter, r *http.Request, agentI
 		select {
 		case <-r.Context().Done():
 			return
+		case <-s.stopping:
+			w.WriteHeader(http.StatusNoContent)
+			return
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
 }
 
 func (s *Server) handleTaskSubroutes(w http.ResponseWriter, r *http.Request) {
-	if !s.authorizeAgent(w, r) {
+	agent, ok := s.authorizeAgent(w, r)
+	if !ok {
 		return
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/tasks/")
@@ -1052,28 +1006,29 @@ func (s *Server) handleTaskSubroutes(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid task id"})
 		return
 	}
-	switch parts[1] {
-	case "events":
-		s.handleTaskEvent(w, r, taskID)
-	case "complete":
-		s.handleTaskComplete(w, r, taskID)
-	default:
-		http.NotFound(w, r)
-	}
-}
-
-func (s *Server) handleTaskEvent(w http.ResponseWriter, r *http.Request, taskID int64) {
-	if r.Method != http.MethodPost {
-		methodNotAllowed(w)
-		return
-	}
 	task, ok, err := s.store.GetTask(r.Context(), taskID)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
-	if !ok {
+	if !ok || task.AgentID != agent.ID {
+		// The same answer for both, so that an agent cannot probe for the tasks of others.
 		http.NotFound(w, r)
+		return
+	}
+	switch parts[1] {
+	case "events":
+		s.handleTaskEvent(w, r, task)
+	case "complete":
+		s.handleTaskComplete(w, r, agent, task)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (s *Server) handleTaskEvent(w http.ResponseWriter, r *http.Request, task store.Task) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w)
 		return
 	}
 	var req taskEventRequest
@@ -1110,18 +1065,9 @@ func (s *Server) handleTaskEvent(w http.ResponseWriter, r *http.Request, taskID 
 	writeJSON(w, http.StatusAccepted, event)
 }
 
-func (s *Server) handleTaskComplete(w http.ResponseWriter, r *http.Request, taskID int64) {
+func (s *Server) handleTaskComplete(w http.ResponseWriter, r *http.Request, agent config.Agent, task store.Task) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w)
-		return
-	}
-	task, ok, err := s.store.GetTask(r.Context(), taskID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if !ok {
-		http.NotFound(w, r)
 		return
 	}
 	var req taskCompleteRequest
@@ -1140,92 +1086,9 @@ func (s *Server) handleTaskComplete(w http.ResponseWriter, r *http.Request, task
 	if requestID == "" {
 		requestID = fmt.Sprintf("task-%d", task.ID)
 	}
-	if err := s.store.CompleteTask(r.Context(), taskID, req.Status); err != nil {
-		if err == store.ErrTaskAlreadyCompleted {
-			writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
-			return
-		}
+	if err := s.finishTask(r.Context(), agent, task, store.Outcome{Succeeded: req.Status == "succeeded", Message: req.Message, RequestID: requestID}); err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
-	}
-	if req.Message != "" {
-		_, _ = s.store.AddTaskEvent(r.Context(), store.TaskEvent{
-			TaskID:       task.ID,
-			DeploymentID: task.DeploymentID,
-			RequestID:    requestID,
-			Level:        req.Status,
-			Message:      req.Message,
-		})
-	}
-	deployment, ok, err := s.store.GetDeployment(r.Context(), task.DeploymentID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err)
-		return
-	}
-	if !ok {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "deployment not found"})
-		return
-	}
-
-	if req.Status == "failed" {
-		if taskAction(task.PayloadJSON) != "stop" {
-			previous, ok, err := s.store.LatestRunningDeploymentByHostExcluding(r.Context(), deployment.Host, deployment.ID)
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, err)
-				return
-			}
-			if ok {
-				if rollbackErr := s.rollbackDeploymentRoute(r.Context(), previous); rollbackErr != nil {
-					writeError(w, http.StatusInternalServerError, rollbackErr)
-					return
-				}
-			}
-		}
-		retryable := taskAction(task.PayloadJSON) != "stop"
-		if err := s.markDeploymentFailed(r.Context(), deployment, req.Message, retryable); err != nil {
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
-		return
-	}
-
-	switch task.Type {
-	case "build":
-		if err := s.enqueueRunTask(r.Context(), deployment, task.AgentID); err != nil {
-			if failErr := s.markDeploymentFailed(r.Context(), deployment, err.Error(), true); failErr != nil {
-				writeError(w, http.StatusInternalServerError, failErr)
-				return
-			}
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
-	case "run":
-		if taskAction(task.PayloadJSON) == "stop" {
-			if err := s.store.UpdateDeploymentStatus(r.Context(), deployment.ID, "stopped"); err != nil {
-				writeError(w, http.StatusInternalServerError, err)
-				return
-			}
-			if err := s.store.ClearDeploymentRetryState(r.Context(), deployment.ID); err != nil {
-				writeError(w, http.StatusInternalServerError, err)
-				return
-			}
-			if cleanupErr := s.cleanupRoutesForAppIfNoRunningDeployments(r.Context(), deployment.AppName); cleanupErr != nil {
-				writeError(w, http.StatusInternalServerError, cleanupErr)
-				return
-			}
-			s.hub.publish("deployment", map[string]interface{}{"id": deployment.ID, "status": "stopped"})
-			writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
-			return
-		}
-		if err := s.finishRunTask(r.Context(), deployment, task.AgentID, req.Port); err != nil {
-			if failErr := s.markDeploymentFailed(r.Context(), deployment, err.Error(), true); failErr != nil {
-				writeError(w, http.StatusInternalServerError, failErr)
-				return
-			}
-			writeError(w, http.StatusInternalServerError, err)
-			return
-		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "recorded"})
 }
@@ -1236,11 +1099,15 @@ func (s *Server) handleAppSubroutes(w http.ResponseWriter, r *http.Request) {
 	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/apps/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	appName := parts[0]
+	if len(parts) == 1 && appName != "" {
+		s.handleAppRelease(w, r, appName)
+		return
+	}
 	if len(parts) < 2 || parts[1] != "secrets" {
 		http.NotFound(w, r)
 		return
 	}
-	appName := parts[0]
 	if len(parts) == 2 && r.Method == http.MethodGet {
 		keys, err := s.store.ListSecretKeys(r.Context(), appName)
 		if err != nil {
@@ -1268,6 +1135,17 @@ func (s *Server) handleAppSubroutes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
+	if req.Repo != "" && !s.claimAppForSecret(w, r, appName, req.Repo) {
+		return
+	}
+	if !forgeyaml.ValidEnvName(key) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid secret name"})
+		return
+	}
+	if strings.ContainsRune(req.Value, 0) || len(key)+len(req.Value) > maxSecretBytes {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("a secret must not contain zero bytes or exceed %d KiB", maxSecretBytes>>10)})
+		return
+	}
 	nonce, ciphertext, err := s.vault.Encrypt(req.Value, appName+":"+key)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
@@ -1278,7 +1156,10 @@ func (s *Server) handleAppSubroutes(w http.ResponseWriter, r *http.Request) {
 		Key:        key,
 		Nonce:      nonce,
 		Ciphertext: ciphertext,
-	}); err != nil {
+	}); errors.Is(err, store.ErrAppUnclaimed) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error() + "; send \"repo\": \"owner/name\" with the secret"})
+		return
+	} else if err != nil {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
@@ -1309,445 +1190,49 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err)
 		return
 	}
+	appHealth, err := s.store.AppHealth(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err)
+		return
+	}
+	routesInSync := int64(1)
+	if s.routesStale.Load() {
+		routesInSync = 0
+	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	_, _ = fmt.Fprintln(w, "# HELP forge_deployments_total Deployments by state.")
-	_, _ = fmt.Fprintln(w, "# TYPE forge_deployments_total gauge")
-	for status, count := range deploymentCounts {
-		_, _ = fmt.Fprintf(w, "forge_deployments_total{status=%q} %d\n", status, count)
-	}
-	_, _ = fmt.Fprintln(w, "# HELP forge_tasks_total Tasks by state.")
-	_, _ = fmt.Fprintln(w, "# TYPE forge_tasks_total gauge")
-	for status, count := range taskCounts {
-		_, _ = fmt.Fprintf(w, "forge_tasks_total{status=%q} %d\n", status, count)
-	}
-	_, _ = fmt.Fprintln(w, "# HELP forge_agents_online Online worker agents.")
-	_, _ = fmt.Fprintln(w, "# TYPE forge_agents_online gauge")
-	_, _ = fmt.Fprintf(w, "forge_agents_online %d\n", len(agents))
-}
-
-func (s *Server) schedulerLoop(ctx context.Context) {
-	ticker := time.NewTicker(s.cfg.SchedulerTick)
-	defer ticker.Stop()
-	lastTaskEventPrune := time.Time{}
-	lastDeploymentReconcile := time.Now()
-	for {
-		if err := s.retryDueFailedDeployments(ctx, time.Now()); err != nil {
-			log.Printf("retry failed deployments: %v", err)
-		}
-		if err := s.schedulePending(ctx); err != nil {
-			log.Printf("scheduler: %v", err)
-		}
-		now := time.Now()
-		if err := s.sweepStaleWork(ctx, now); err != nil {
-			log.Printf("stale work sweep: %v", err)
-		}
-		if now.Sub(lastDeploymentReconcile) >= deploymentReconcileInterval {
-			if err := s.reconcileRunningDeployments(ctx); err != nil {
-				log.Printf("deployment reconciliation: %v", err)
-			}
-			lastDeploymentReconcile = now
-		}
-		if lastTaskEventPrune.IsZero() || now.Sub(lastTaskEventPrune) >= 24*time.Hour {
-			if err := s.store.PruneTaskEventsBefore(ctx, now.Add(-30*24*time.Hour)); err != nil {
-				log.Printf("task event retention: %v", err)
-			} else {
-				lastTaskEventPrune = now
-			}
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-		}
+	writeMetric(w, "forge_deployments", "gauge", "Deployments by state.", "status", deploymentCounts)
+	writeMetric(w, "forge_deployment_failures_total", "counter", "Deployments that failed since the control plane started.", "", map[string]int64{"": s.failures.Load()})
+	writeMetric(w, "forge_apps", "gauge", "Apps by health.", "state", appHealth)
+	writeMetric(w, "forge_tasks", "gauge", "Tasks by state.", "status", taskCounts)
+	writeMetric(w, "forge_routes_in_sync", "gauge", "Whether Caddy has the current app routes.", "", map[string]int64{"": routesInSync})
+	writeMetric(w, "forge_agents_online", "gauge", "Online worker agents.", "", map[string]int64{"": int64(len(agents))})
+	if s.cfg.BackupDir != "" {
+		writeMetric(w, "forge_last_backup_timestamp_seconds", "gauge", "Time of the newest database backup, or 0.", "", map[string]int64{"": lastBackup(s.cfg.BackupDir)})
 	}
 }
 
-func (s *Server) sweepStaleWork(ctx context.Context, now time.Time) error {
-	if s.cfg.DeploymentLeaseTimeout > 0 {
-		deployments, err := s.store.StaleDeploymentsByStatuses(ctx, []string{"pending", "building", "deploying"}, now.Add(-s.cfg.DeploymentLeaseTimeout))
-		if err != nil {
-			return err
-		}
-		for _, deployment := range deployments {
-			if err := s.expireDeployment(ctx, deployment, "deployment lease expired"); err != nil {
-				return err
-			}
-		}
-	}
-	if s.cfg.TaskLeaseTimeout > 0 {
-		tasks, err := s.store.StaleInProgressTasks(ctx, now.Add(-s.cfg.TaskLeaseTimeout))
-		if err != nil {
-			return err
-		}
-		for _, task := range tasks {
-			if err := s.expireTask(ctx, task, "task lease expired"); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (s *Server) expireDeployment(ctx context.Context, deployment store.Deployment, reason string) error {
-	if err := s.store.CancelTasksForDeployment(ctx, deployment.ID); err != nil {
-		return err
-	}
-	return s.markDeploymentFailed(ctx, deployment, reason, true)
-}
-
-func (s *Server) expireTask(ctx context.Context, task store.Task, reason string) error {
-	if err := s.store.CompleteTask(ctx, task.ID, "failed"); err != nil && err != store.ErrTaskAlreadyCompleted {
-		return err
-	}
-	if _, err := s.store.AddTaskEvent(ctx, store.TaskEvent{
-		TaskID:       task.ID,
-		DeploymentID: task.DeploymentID,
-		RequestID: func() string {
-			requestID := taskRequestID(task.PayloadJSON)
-			if requestID == "" {
-				return fmt.Sprintf("task-%d", task.ID)
-			}
-			return requestID
-		}(),
-		Level:   "error",
-		Message: reason,
-	}); err != nil {
-		return err
-	}
-	deployment, ok, err := s.store.GetDeployment(ctx, task.DeploymentID)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return nil
-	}
-	if taskAction(task.PayloadJSON) != "stop" {
-		previous, ok, err := s.store.LatestRunningDeploymentByHostExcluding(ctx, deployment.Host, deployment.ID)
-		if err != nil {
-			return err
-		}
-		if ok {
-			if rollbackErr := s.rollbackDeploymentRoute(ctx, previous); rollbackErr != nil {
-				return rollbackErr
-			}
-		}
-	}
-	return s.markDeploymentFailed(ctx, deployment, reason, true)
-}
-
-func (s *Server) cleanupRoutesForAppIfNoRunningDeployments(ctx context.Context, appName string) error {
-	has, err := s.store.HasRunningDeploymentApp(ctx, appName)
-	if err != nil {
-		return err
-	}
-	if has {
-		return nil
-	}
-	return s.proxy.DeleteRoute(ctx, appName)
-}
-
-func (s *Server) reconcileRunningDeployments(ctx context.Context) error {
-	deployments, err := s.store.ListDeploymentsByStatus(ctx, "running")
-	if err != nil {
-		return err
-	}
-	needsRouteSync := false
-	for _, deployment := range deployments {
-		healthy, reason, err := s.deploymentHealthy(ctx, deployment)
-		if err != nil {
-			return err
-		}
-		if healthy {
-			if err := s.store.SetDeploymentHealthObservation(ctx, deployment.ID, "healthy", ""); err != nil {
-				return err
-			}
-			continue
-		}
-		if preserveRunningDeploymentOnHealthFailure(reason) {
-			log.Printf("deployment %d (%s) health is degraded but deployment remains running: %s", deployment.ID, deployment.AppName, reason)
-			if err := s.store.SetDeploymentHealthObservation(ctx, deployment.ID, "unhealthy", reason); err != nil {
-				return err
-			}
-			continue
-		}
-		log.Printf("deployment %d (%s) marked failed after health reconciliation: %s", deployment.ID, deployment.AppName, reason)
-		if err := s.markDeploymentFailed(ctx, deployment, reason, true); err != nil {
-			return err
-		}
-		needsRouteSync = true
-	}
-	if needsRouteSync {
-		return s.syncRunningRoutes(ctx)
-	}
-	return nil
-}
-
-func (s *Server) deploymentHealthy(ctx context.Context, deployment store.Deployment) (bool, string, error) {
-	if deployment.AssignedAgentID == "" {
-		return false, "no assigned agent", nil
-	}
-	if deployment.TargetPort <= 0 {
-		return false, "no target port", nil
-	}
-	agent, ok, err := s.store.GetAgent(ctx, deployment.AssignedAgentID)
-	if err != nil {
-		return false, "", err
-	}
-	if !ok || agent.Address == "" {
-		return false, "assigned agent is missing", nil
-	}
-	if s.cfg.OnlineWindow > 0 && time.Since(agent.LastSeen) > s.cfg.OnlineWindow {
-		return false, "assigned agent is offline", nil
-	}
-	appConfig, configReason := parseDeploymentConfig(deployment.ConfigJSON)
-	if configReason != "" {
-		return false, configReason, nil
-	}
-	if appConfig.Health.Path == "" {
-		appConfig.Health.Path = "/"
-	}
-	if !strings.HasPrefix(appConfig.Health.Path, "/") {
-		return false, "invalid health path", nil
-	}
-	timeout := boundedDuration(appConfig.Health.Timeout, 2*time.Second, 100*time.Millisecond, 2*time.Second)
-	interval := boundedDuration(appConfig.Health.Interval, 500*time.Millisecond, 0, time.Second)
-	attempts := appConfig.Health.Retries
-	if attempts <= 0 {
-		attempts = 1
-	}
-	if attempts > 2 {
-		attempts = 2
-	}
-	healthURL := url.URL{
-		Scheme: "http",
-		Host:   net.JoinHostPort(agent.Address, strconv.Itoa(deployment.TargetPort)),
-		Path:   appConfig.Health.Path,
-	}
-	client := http.Client{Timeout: timeout}
-	lastReason := "health probe failed"
-	for attempt := 1; attempt <= attempts; attempt++ {
-		req, requestReason, cancel := newHealthProbeRequest(ctx, healthURL.String(), timeout)
-		if requestReason != "" {
-			return false, requestReason, nil
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			lastReason = err.Error()
+// writeMetric writes one metric with a value per label, or a single value if label is empty.
+func writeMetric(w io.Writer, name string, kind string, help string, label string, values map[string]int64) {
+	_, _ = fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, kind)
+	for _, key := range slices.Sorted(maps.Keys(values)) {
+		if label == "" {
+			_, _ = fmt.Fprintf(w, "%s %d\n", name, values[key])
 		} else {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
-			_ = resp.Body.Close()
-			if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusBadRequest {
-				cancel()
-				return true, "", nil
-			}
-			lastReason = fmt.Sprintf("health returned HTTP %d", resp.StatusCode)
+			_, _ = fmt.Fprintf(w, "%s{%s=%q} %d\n", name, label, key, values[key])
 		}
-		cancel()
-		if attempt < attempts && interval > 0 {
-			select {
-			case <-ctx.Done():
-				return false, ctx.Err().Error(), nil
-			case <-time.After(interval):
-			}
-		}
-	}
-	return false, lastReason, nil
-}
-
-func preserveRunningDeploymentOnHealthFailure(reason string) bool {
-	switch reason {
-	case "assigned agent is offline", "assigned agent is missing":
-		return true
-	default:
-		return false
 	}
 }
 
-func parseDeploymentConfig(configJSON string) (forgeyaml.Config, string) {
-	var appConfig forgeyaml.Config
-	if err := json.Unmarshal([]byte(configJSON), &appConfig); err != nil {
-		return forgeyaml.Config{}, "invalid deployment config"
-	}
-	return appConfig, ""
-}
-
-func newHealthProbeRequest(ctx context.Context, healthURL string, timeout time.Duration) (*http.Request, string, context.CancelFunc) {
-	probeCtx, cancel := context.WithTimeout(ctx, timeout)
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, healthURL, nil)
-	if err != nil {
-		cancel()
-		return nil, "invalid health URL", nil
-	}
-	return req, "", cancel
-}
-
-func boundedDuration(value string, fallback time.Duration, min time.Duration, max time.Duration) time.Duration {
-	duration := fallback
-	if parsed, err := time.ParseDuration(strings.TrimSpace(value)); err == nil {
-		duration = parsed
-	}
-	if duration < min {
-		return min
-	}
-	if max > 0 && duration > max {
-		return max
-	}
-	return duration
-}
-
-func (s *Server) schedulePending(ctx context.Context) error {
-	deployments, err := s.store.ListDeploymentsByStatus(ctx, "pending")
-	if err != nil {
-		return err
-	}
-	if len(deployments) == 0 {
-		return nil
-	}
-	agents, err := s.store.OnlineAgents(ctx, time.Now().Add(-s.cfg.OnlineWindow))
-	if err != nil {
-		return err
-	}
-	activeTasks, err := s.store.ActiveTaskCountsByAgent(ctx)
-	if err != nil {
-		return err
-	}
-	scheduled := 0
-	for _, deployment := range deployments {
-		if scheduled >= s.cfg.MaxScheduleBatch {
-			return nil
-		}
-		var appConfig forgeyaml.Config
-		if err := json.Unmarshal([]byte(deployment.ConfigJSON), &appConfig); err != nil {
-			if failErr := s.markDeploymentFailed(ctx, deployment, "invalid deployment config", true); failErr != nil {
-				return failErr
-			}
-			continue
-		}
-		agent, ok := chooseAgent(agentsWithTaskCapacity(agents, activeTasks, s.cfg.MaxTasksPerAgent), appConfig.Resources.CPU, appConfig.Resources.MemoryBytes)
-		if !ok {
-			continue
-		}
-		payload, err := s.taskPayload(ctx, deployment, appConfig)
-		if err != nil {
-			if failErr := s.markDeploymentFailed(ctx, deployment, err.Error(), true); failErr != nil {
-				return failErr
-			}
-			continue
-		}
-		payloadJSON, _ := json.Marshal(payload)
-		if _, err := s.store.CreateTask(ctx, store.Task{
-			DeploymentID: deployment.ID,
-			AgentID:      agent.ID,
-			Type:         "build",
-			Status:       "pending",
-			PayloadJSON:  string(payloadJSON),
-		}); err != nil {
-			return err
-		}
-		if err := s.store.UpdateDeploymentAssignment(ctx, deployment.ID, agent.ID, "building"); err != nil {
-			return err
-		}
-		activeTasks[agent.ID]++
-		scheduled++
-		s.hub.publish("deployment", map[string]interface{}{"id": deployment.ID, "status": "building", "agent_id": agent.ID})
-	}
-	return nil
-}
-
-func (s *Server) retryDueFailedDeployments(ctx context.Context, now time.Time) error {
-	if deploymentRetryMaxAttempts <= 0 {
-		return nil
-	}
-	latestDeployments, err := s.store.LatestDeploymentPerApp(ctx)
-	if err != nil {
-		return err
-	}
-	latestByID := make(map[int64]struct{}, len(latestDeployments))
-	for _, deployment := range latestDeployments {
-		latestByID[deployment.ID] = struct{}{}
-	}
-	failedDeployments, err := s.store.ListDeploymentsByStatus(ctx, "failed")
-	if err != nil {
-		return err
-	}
-	for _, deployment := range failedDeployments {
-		if _, ok := latestByID[deployment.ID]; !ok {
-			continue
-		}
-		state, ok, err := s.store.DeploymentRetryStateByDeploymentID(ctx, deployment.ID)
-		if err != nil {
-			log.Printf("retry state lookup failed for deployment %d: %v", deployment.ID, err)
-			continue
-		}
-		if !ok || state.AttemptCount > deploymentRetryMaxAttempts {
-			continue
-		}
-		if now.Before(state.NextRetryAt) {
-			continue
-		}
-		if err := s.store.QueueDeploymentRetry(ctx, deployment.ID); err != nil {
-			log.Printf("auto retry queue failed for deployment %d: %v", deployment.ID, err)
-			continue
-		}
-		s.hub.publish("deployment", map[string]interface{}{"id": deployment.ID, "status": "pending"})
-	}
-	return nil
-}
-
-func (s *Server) markDeploymentFailed(ctx context.Context, deployment store.Deployment, reason string, retryable bool) error {
-	if strings.TrimSpace(reason) == "" {
-		reason = "deployment failed"
-	}
-	if err := s.store.SetDeploymentHealthObservation(ctx, deployment.ID, "unhealthy", reason); err != nil {
-		return err
-	}
-	if err := s.store.UpdateDeploymentStatus(ctx, deployment.ID, "failed"); err != nil {
-		return err
-	}
-	if retryable {
-		if err := s.recordDeploymentRetryFailure(ctx, deployment.ID, reason); err != nil {
-			return err
-		}
-	} else if err := s.store.ClearDeploymentRetryState(ctx, deployment.ID); err != nil {
-		return err
-	}
-	if err := s.cleanupRoutesForAppIfNoRunningDeployments(ctx, deployment.AppName); err != nil {
-		return err
-	}
-	s.hub.publish("deployment", map[string]interface{}{"id": deployment.ID, "status": "failed"})
-	return nil
-}
-
-func (s *Server) recordDeploymentRetryFailure(ctx context.Context, deploymentID int64, reason string) error {
-	if strings.TrimSpace(reason) == "" {
-		reason = "deployment failed"
-	}
-	state, ok, err := s.store.DeploymentRetryStateByDeploymentID(ctx, deploymentID)
-	if err != nil {
-		return err
-	}
-	attemptCount := 1
-	if ok {
-		attemptCount = state.AttemptCount + 1
-	}
-	return s.store.UpsertDeploymentRetryState(ctx, deploymentID, attemptCount, time.Now().Add(deploymentRetryDelay(attemptCount)), reason)
-}
-
-func deploymentRetryDelay(attemptCount int) time.Duration {
-	if attemptCount <= 1 {
-		return deploymentRetryBaseDelay
-	}
-	delay := deploymentRetryBaseDelay
-	for i := 1; i < attemptCount && delay < deploymentRetryMaxDelay; i++ {
-		delay *= 2
-		if delay >= deploymentRetryMaxDelay {
-			return deploymentRetryMaxDelay
+// lastBackup returns when the newest backup was finished. The backup job gives a file its final name only after checking it.
+func lastBackup(dir string) int64 {
+	files, _ := filepath.Glob(filepath.Join(dir, "forge-*.db.gz"))
+	var newest int64
+	for _, file := range files {
+		if info, err := os.Stat(file); err == nil {
+			newest = max(newest, info.ModTime().Unix())
 		}
 	}
-	if delay < deploymentRetryBaseDelay {
-		return deploymentRetryBaseDelay
-	}
-	return delay
+	return newest
 }
 
 func agentsWithTaskCapacity(agents []store.Agent, activeTasks map[string]int, maxTasks int) []store.Agent {
@@ -1764,6 +1249,8 @@ func agentsWithTaskCapacity(agents []store.Agent, activeTasks map[string]int, ma
 }
 
 func chooseDeploymentPortForAgent(deploymentID int64, used map[int]bool, start int, end int, agentAddress string) (int, error) {
+	// Start with Forge's deterministic port choice, then probe the worker to
+	// avoid reusing a port still held by an orphaned process.
 	for {
 		port, err := chooseDeploymentPort(deploymentID, used, start, end)
 		if err != nil {
@@ -1777,10 +1264,11 @@ func chooseDeploymentPortForAgent(deploymentID int64, used map[int]bool, start i
 }
 
 func portAppearsBound(agentAddress string, port int) bool {
+	// The database tracks assigned ports, but the kernel is the final authority.
 	if strings.TrimSpace(agentAddress) == "" || port <= 0 {
 		return false
 	}
-	dialer := net.Dialer{Timeout: deploymentPortProbeTimeout}
+	dialer := net.Dialer{Timeout: portProbeTimeout}
 	conn, err := dialer.DialContext(context.Background(), "tcp", net.JoinHostPort(agentAddress, strconv.Itoa(port)))
 	if err != nil {
 		return false
@@ -1789,182 +1277,7 @@ func portAppearsBound(agentAddress string, port int) bool {
 	return true
 }
 
-func (s *Server) enqueueRunTask(ctx context.Context, deployment store.Deployment, agentID string) error {
-	var appConfig forgeyaml.Config
-	if err := json.Unmarshal([]byte(deployment.ConfigJSON), &appConfig); err != nil {
-		return err
-	}
-	agent, ok, err := s.store.GetAgent(ctx, agentID)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("agent %s not found", agentID)
-	}
-	usedPorts, err := s.store.UsedTargetPorts(ctx, agentID)
-	if err != nil {
-		return err
-	}
-	if deployment.TargetPort <= 0 || usedPorts[deployment.TargetPort] || portAppearsBound(agent.Address, deployment.TargetPort) {
-		port, err := chooseDeploymentPortForAgent(deployment.ID, usedPorts, s.cfg.AppPortStart, s.cfg.AppPortEnd, agent.Address)
-		if err != nil {
-			return err
-		}
-		if err := s.store.SetDeploymentTargetPort(ctx, deployment.ID, port); err != nil {
-			return err
-		}
-		deployment.TargetPort = port
-	}
-	payload, err := s.taskPayload(ctx, deployment, appConfig)
-	if err != nil {
-		return err
-	}
-	payloadJSON, _ := json.Marshal(payload)
-	if _, err := s.store.CreateTask(ctx, store.Task{
-		DeploymentID: deployment.ID,
-		AgentID:      agentID,
-		Type:         "run",
-		Status:       "pending",
-		PayloadJSON:  string(payloadJSON),
-	}); err != nil {
-		return err
-	}
-	if err := s.store.UpdateDeploymentStatus(ctx, deployment.ID, "deploying"); err != nil {
-		return err
-	}
-	s.hub.publish("deployment", map[string]interface{}{"id": deployment.ID, "status": "deploying", "agent_id": agentID})
-	return nil
-}
-
-func (s *Server) finishRunTask(ctx context.Context, deployment store.Deployment, agentID string, port int) error {
-	previousDeployments, err := s.store.RunningDeploymentsByHostExcluding(ctx, deployment.Host, deployment.ID)
-	if err != nil {
-		return err
-	}
-	hasPrevious := len(previousDeployments) > 0
-	if port <= 0 {
-		port = deployment.TargetPort
-		if port <= 0 {
-			var appConfig forgeyaml.Config
-			if err := json.Unmarshal([]byte(deployment.ConfigJSON), &appConfig); err == nil {
-				port = appConfig.Run.Port
-			}
-		}
-	}
-	agent, ok, err := s.store.GetAgent(ctx, agentID)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("agent %s not found", agentID)
-	}
-	dial := fmt.Sprintf("%s:%d", agent.Address, port)
-
-	if err := s.store.MarkDeploymentRunning(ctx, deployment.ID, port); err != nil {
-		return err
-	}
-
-	if err := s.proxy.EnsureRoute(ctx, deployment.AppName, deployment.Host, dial); err != nil {
-		if hasPrevious {
-			if rollbackErr := s.rollbackDeploymentRoute(ctx, previousDeployments[0]); rollbackErr != nil {
-				return fmt.Errorf("ensure route failed: %w (rollback failed: %v)", err, rollbackErr)
-			}
-		}
-		if failErr := s.markDeploymentFailed(ctx, deployment, "route installation failed", true); failErr != nil {
-			return failErr
-		}
-		return err
-	}
-
-	for _, previous := range previousDeployments {
-		if stopErr := s.enqueueStopTask(ctx, previous); stopErr != nil {
-			log.Printf("stop enqueue failed for deployment %d: %v", previous.ID, stopErr)
-			if err := s.markDeploymentFailed(ctx, previous, stopErr.Error(), false); err != nil {
-				return err
-			}
-		}
-	}
-	if err := s.store.SetDeploymentHealthObservation(ctx, deployment.ID, "healthy", ""); err != nil {
-		return err
-	}
-	if err := s.store.ClearDeploymentRetryState(ctx, deployment.ID); err != nil {
-		return err
-	}
-
-	s.hub.publish("deployment", map[string]interface{}{
-		"id":          deployment.ID,
-		"status":      "running",
-		"host":        deployment.Host,
-		"target_port": port,
-	})
-	return nil
-}
-
-func (s *Server) enqueueStopTask(ctx context.Context, deployment store.Deployment) error {
-	if deployment.AssignedAgentID == "" {
-		return fmt.Errorf("deployment %d has no assigned agent", deployment.ID)
-	}
-	var appConfig forgeyaml.Config
-	if err := json.Unmarshal([]byte(deployment.ConfigJSON), &appConfig); err != nil {
-		return err
-	}
-	payload, err := s.taskPayload(ctx, deployment, appConfig)
-	if err != nil {
-		return err
-	}
-	payload["action"] = "stop"
-	payload["run_command"] = ""
-	payload["build_commands"] = []string{}
-	payloadJSON, _ := json.Marshal(payload)
-	if _, err := s.store.CreateTask(ctx, store.Task{
-		DeploymentID: deployment.ID,
-		AgentID:      deployment.AssignedAgentID,
-		Type:         "run",
-		Status:       "pending",
-		PayloadJSON:  string(payloadJSON),
-	}); err != nil {
-		return err
-	}
-	return s.store.UpdateDeploymentStatus(ctx, deployment.ID, "stopping")
-}
-
-func (s *Server) rollbackDeploymentRoute(ctx context.Context, deployment store.Deployment) error {
-	agent, ok, err := s.store.GetAgent(ctx, deployment.AssignedAgentID)
-	if err != nil {
-		return err
-	}
-	if !ok || agent.Address == "" || deployment.TargetPort <= 0 {
-		return fmt.Errorf("previous deployment %d is not routable", deployment.ID)
-	}
-	dial := fmt.Sprintf("%s:%d", agent.Address, deployment.TargetPort)
-	if err := s.proxy.EnsureRoute(ctx, deployment.AppName, deployment.Host, dial); err != nil {
-		return err
-	}
-	s.hub.publish("deployment", map[string]interface{}{
-		"id":          deployment.ID,
-		"status":      "running",
-		"host":        deployment.Host,
-		"target_port": deployment.TargetPort,
-	})
-	return nil
-}
-
 func (s *Server) taskPayload(ctx context.Context, deployment store.Deployment, appConfig forgeyaml.Config) (map[string]interface{}, error) {
-	env := make(map[string]string)
-	for _, key := range appConfig.Env {
-		secret, ok, err := s.store.GetSecret(ctx, appConfig.Name, key)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
-		}
-		value, err := s.vault.Decrypt(secret.Nonce, secret.Ciphertext, appConfig.Name+":"+key)
-		if err != nil {
-			return nil, err
-		}
-		env[key] = value
-	}
 	repoFullName := repoFullNameFromURL(deployment.RepoURL)
 	hasRepoCredential := false
 	if repoFullName != "" {
@@ -1974,9 +1287,11 @@ func (s *Server) taskPayload(ctx context.Context, deployment store.Deployment, a
 		}
 		hasRepoCredential = has
 	}
+	// The payload tells the agent whether a repo credential exists, not the
+	// credential itself. The agent must request it after claiming the task.
 	return map[string]interface{}{
 		"deployment_id":            deployment.ID,
-		"app_name":                 appConfig.Name,
+		"app_name":                 deployment.AppName,
 		"repo_url":                 deployment.RepoURL,
 		"repo_full_name":           repoFullName,
 		"repo_credential_required": hasRepoCredential,
@@ -1985,7 +1300,7 @@ func (s *Server) taskPayload(ctx context.Context, deployment store.Deployment, a
 		"branch":                   deployment.Branch,
 		"runtime":                  appConfig.Runtime,
 		"host":                     deployment.Host,
-		"workdir":                  filepath.Join(s.cfg.DefaultAgentRoot, sanitizeHost(appConfig.Name), strconv.FormatInt(deployment.ID, 10)),
+		"workdir":                  filepath.Join(s.cfg.DefaultAgentRoot, sanitizeHost(deployment.AppName), strconv.FormatInt(deployment.ID, 10)),
 		"build_commands":           appConfig.Build.Commands,
 		"run_command":              appConfig.Run.Command,
 		"port":                     deploymentPort(deployment, appConfig),
@@ -1995,25 +1310,20 @@ func (s *Server) taskPayload(ctx context.Context, deployment store.Deployment, a
 			"cpu":          appConfig.Resources.CPU,
 		},
 		"health": map[string]interface{}{
-			"path":     appConfig.Health.Path,
-			"interval": appConfig.Health.Interval,
-			"timeout":  appConfig.Health.Timeout,
-			"retries":  appConfig.Health.Retries,
+			"path":        appConfig.Health.Path,
+			"interval_ms": durationMillis(appConfig.Health.Interval),
+			"timeout_ms":  durationMillis(appConfig.Health.Timeout),
+			"retries":     appConfig.Health.Retries,
 		},
-		"env": env,
+		// Only the names are stored. The values are decrypted when the agent claims the task.
+		"env_keys": appConfig.Env,
 	}, nil
 }
 
-func taskAction(payloadJSON string) string {
-	if payloadJSON == "" {
-		return ""
-	}
-	var payload map[string]interface{}
-	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {
-		return ""
-	}
-	action, _ := payload["action"].(string)
-	return action
+// durationMillis converts a duration that the manifest parser already accepted.
+func durationMillis(value string) int64 {
+	duration, _ := time.ParseDuration(value)
+	return max(duration.Milliseconds(), 1)
 }
 
 func taskRequestID(payloadJSON string) string {
@@ -2096,27 +1406,43 @@ func chooseDeploymentPort(deploymentID int64, used map[int]bool, start int, end 
 	return 0, fmt.Errorf("no free app ports in range %d-%d", start, end)
 }
 
-func (s *Server) createDeploymentFromRepo(ctx context.Context, repoURL string, repoFullName string, branch string, commit string, timeout time.Duration) (store.Deployment, error) {
-	appConfig, resolvedCommit, err := s.cloneParseResolveForgeYAML(ctx, repoURL, repoFullName, branch, commit, timeout)
+var (
+	errNotBranchTip = errors.New("the commit is no longer the newest one on its branch")
+	errReservedName = errors.New("this app name is reserved for the Forge admin console")
+)
+
+// deploymentRequest says what to deploy. Webhooks set tipOnly and delivery, because their content comes from outside; an operator may choose any commit.
+type deploymentRequest struct {
+	repoURL      string
+	repoFullName string
+	branch       string
+	commit       string
+	tipOnly      bool
+	delivery     string
+	timeout      time.Duration
+}
+
+// createDeploymentFromRepo reads and validates the manifest first, so that a bad one fails before any task, port or process exists.
+func (s *Server) createDeploymentFromRepo(ctx context.Context, request deploymentRequest) (store.Deployment, error) {
+	appConfig, resolvedCommit, err := s.cloneAndParseForgeYAML(ctx, request)
 	if err != nil {
 		return store.Deployment{}, err
 	}
-	subdomain := sanitizeHost(appConfig.Name)
-	if err := s.validateReservedSubdomain(subdomain, repoFullName, appConfig.Name); err != nil {
+	if err := s.validateReservedName(appConfig.Name, request.repoFullName); err != nil {
 		return store.Deployment{}, err
 	}
 	configJSON, err := json.Marshal(appConfig)
 	if err != nil {
 		return store.Deployment{}, err
 	}
-	deployment, err := s.store.CreateDeployment(ctx, store.Deployment{
+	deployment, err := s.store.CreateDeploymentForRepo(ctx, request.repoFullName, request.delivery, store.Deployment{
 		AppName:    appConfig.Name,
-		RepoURL:    repoURL,
+		RepoURL:    request.repoURL,
 		CommitSHA:  resolvedCommit,
-		Branch:     branch,
+		Branch:     request.branch,
 		Status:     "pending",
 		ConfigJSON: string(configJSON),
-		Host:       subdomain + "." + strings.TrimPrefix(s.cfg.BaseDomain, "."),
+		Host:       appConfig.Name + "." + strings.TrimPrefix(s.cfg.BaseDomain, "."),
 	})
 	if err != nil {
 		return store.Deployment{}, err
@@ -2125,11 +1451,8 @@ func (s *Server) createDeploymentFromRepo(ctx context.Context, repoURL string, r
 	return deployment, nil
 }
 
-func (s *Server) cloneAndParseForgeYAML(ctx context.Context, repoURL string, repoFullName string, branch string, commit string) (forgeyaml.Config, string, error) {
-	return s.cloneParseResolveForgeYAML(ctx, repoURL, repoFullName, branch, commit, 2*time.Minute)
-}
-
-func (s *Server) cloneParseResolveForgeYAML(ctx context.Context, repoURL string, repoFullName string, branch string, commit string, timeout time.Duration) (forgeyaml.Config, string, error) {
+func (s *Server) cloneAndParseForgeYAML(ctx context.Context, request deploymentRequest) (forgeyaml.Config, string, error) {
+	repoURL, repoFullName, branch, commit, timeout := request.repoURL, request.repoFullName, request.branch, request.commit, request.timeout
 	target := filepath.Join(s.cfg.WorkDir, "repos", strconv.FormatInt(time.Now().UnixNano(), 10))
 	defer func() { _ = os.RemoveAll(target) }()
 	if err := os.MkdirAll(filepath.Dir(target), 0750); err != nil {
@@ -2170,7 +1493,7 @@ func (s *Server) cloneParseResolveForgeYAML(ctx context.Context, repoURL string,
 		}
 		return forgeyaml.Config{}, "", fmt.Errorf("git clone failed for %s; verify the registered credential", repoFullName)
 	}
-	if commit != "" {
+	if commit != "" && !request.tipOnly {
 		if !validCommitSHA(commit) {
 			return forgeyaml.Config{}, "", fmt.Errorf("invalid commit sha")
 		}
@@ -2206,7 +1529,10 @@ func (s *Server) cloneParseResolveForgeYAML(ctx context.Context, repoURL string,
 	if !validCommitSHA(resolvedCommit) {
 		return forgeyaml.Config{}, "", fmt.Errorf("resolved commit sha is invalid")
 	}
-	data, err := os.ReadFile(filepath.Join(target, "forge.yaml")) // #nosec G304 -- target is a freshly created clone directory under the configured work dir.
+	if request.tipOnly && !strings.EqualFold(resolvedCommit, commit) {
+		return forgeyaml.Config{}, "", errNotBranchTip
+	}
+	data, err := readManifest(filepath.Join(target, "forge.yaml"))
 	if err != nil {
 		return forgeyaml.Config{}, "", fmt.Errorf("read forge.yaml: %w", err)
 	}
@@ -2350,6 +1676,9 @@ func validCommitSHA(value string) bool {
 }
 
 func validRepoName(value string) bool {
+	if len(value) > 200 {
+		return false
+	}
 	owner, repo, ok := strings.Cut(value, "/")
 	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
 		return false
@@ -2422,16 +1751,13 @@ func isAcceptableRepoToken(token string) bool {
 	return true
 }
 
-func (s *Server) validateReservedSubdomain(subdomain string, repoFullName string, appName string) error {
-	if subdomain != "admin" {
+// validateReservedName keeps the console's configured name, and "admin" in any case, for the console's repository.
+func (s *Server) validateReservedName(appName string, repoFullName string) error {
+	if appName != "admin" && appName != s.cfg.AdminAppName {
 		return nil
 	}
-	adminName := s.cfg.AdminAppName
-	if adminName == "" {
-		adminName = "admin"
-	}
-	if appName != adminName || s.cfg.AdminAppRepo == "" || !strings.EqualFold(repoFullName, s.cfg.AdminAppRepo) {
-		return fmt.Errorf("subdomain admin is reserved for the Forge admin console")
+	if appName != s.cfg.AdminAppName || s.cfg.AdminAppRepo == "" || !strings.EqualFold(repoFullName, s.cfg.AdminAppRepo) {
+		return errReservedName
 	}
 	return nil
 }
@@ -2634,14 +1960,6 @@ func validDNSName(value string) bool {
 	return true
 }
 
-func (s *Server) authorizeAgent(w http.ResponseWriter, r *http.Request) bool {
-	if constantTimeTokenEqual(bearerToken(r), s.cfg.AgentToken) || constantTimeTokenEqual(r.Header.Get("X-Forge-Agent-Token"), s.cfg.AgentToken) {
-		return true
-	}
-	writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid agent token"})
-	return false
-}
-
 func (s *Server) authorizeAdmin(w http.ResponseWriter, r *http.Request) bool {
 	if constantTimeTokenEqual(bearerToken(r), s.cfg.AdminToken) {
 		return true
@@ -2662,6 +1980,8 @@ func (s *Server) authorizeLocalhostOrAdmin(w http.ResponseWriter, r *http.Reques
 }
 
 func constantTimeTokenEqual(got string, want string) bool {
+	// Empty configured tokens fail closed, and non-empty comparisons avoid
+	// leaking which byte failed first.
 	if got == "" || want == "" {
 		return false
 	}
@@ -2684,9 +2004,16 @@ func readJSON(r *http.Request, target interface{}) error {
 }
 
 func writeJSON(w http.ResponseWriter, status int, value interface{}) {
+	// The length lets agents notice a response that was cut off.
+	body, err := json.Marshal(value)
+	if err != nil {
+		log.Printf("encode response: %v", err)
+		status, body = http.StatusInternalServerError, []byte(`{"error":"Internal Server Error"}`)
+	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
+	_, _ = w.Write(body)
 }
 
 func writeError(w http.ResponseWriter, status int, err error) {
@@ -2753,7 +2080,6 @@ type repoAllowRequest struct {
 type agentRegisterRequest struct {
 	ID             string  `json:"id"`
 	Hostname       string  `json:"hostname"`
-	Address        string  `json:"address"`
 	CPUCapacity    float64 `json:"cpu_capacity"`
 	MemoryCapacity int64   `json:"memory_capacity"`
 	CPUUsed        float64 `json:"cpu_used"`
@@ -2761,7 +2087,8 @@ type agentRegisterRequest struct {
 }
 
 type agentHeartbeatRequest struct {
-	Address    string  `json:"address"`
+	// TaskID is the task in progress, or 0.
+	TaskID     int64   `json:"task_id"`
 	CPUUsed    float64 `json:"cpu_used"`
 	MemoryUsed int64   `json:"memory_used"`
 }
@@ -2776,11 +2103,14 @@ type taskCompleteRequest struct {
 	Status    string `json:"status"`
 	Message   string `json:"message"`
 	RequestID string `json:"request_id"`
-	PID       int    `json:"pid"`
-	Port      int    `json:"port"`
+	// The agent reports these for its own logs. Routes always use the port that the control plane assigned.
+	PID  int `json:"pid"`
+	Port int `json:"port"`
 }
 
 type secretPutRequest struct {
+	// Repo is needed only before the first deployment, to say which repository the app belongs to.
+	Repo  string `json:"repo"`
 	Value string `json:"value"`
 }
 

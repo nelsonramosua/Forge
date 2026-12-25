@@ -1,0 +1,18 @@
+[Unit]
+Description=Back up the Forge database
+RequiresMountsFor=/var/lib/forge
+
+[Service]
+Type=oneshot
+User=forge
+Group=forge
+Environment=FORGE_DB_PATH=/var/lib/forge/forge.db
+Environment=FORGE_BACKUP_DIR=/var/backups/forge
+ExecStart=/usr/local/bin/forge-backup
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/forge /var/backups/forge

@@ -1,4 +1,7 @@
 [Service]
 {% if forge_caddy_dns_cloudflare_enabled | bool %}
-Environment=CF_API_TOKEN={{ vault_cloudflare_api_token }}
+EnvironmentFile=/etc/caddy/cloudflare.env
 {% endif %}
+# The packaged command has --environ, which writes the whole environment to the journal.
+ExecStart=
+ExecStart=/usr/bin/caddy run --config /etc/caddy/Caddyfile

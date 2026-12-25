@@ -28,7 +28,7 @@ func newManualDeployTestServer(t *testing.T) (*Server, http.Handler, *store.Stor
 	}
 	srv := New(config.Config{
 		BaseDomain:       "nforge.space",
-		AgentToken:       "agent-token",
+		Agents:           []config.Agent{testAgent("worker-1", "agent-token"), testAgent("worker-2", "other-agent-token")},
 		AdminToken:       "admin-token",
 		AllowedRepos:     []string{"example/app", "example/private"},
 		AllowedBranches:  []string{"main"},
@@ -94,7 +94,7 @@ func TestManualDeploymentCanceledContextDoesNotCreateDeployment(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	if _, err := srv.createDeploymentFromRepo(ctx, "https://github.com/example/app.git", "example/app", "main", "", manualDeployCloneTimeout); err == nil {
+	if _, err := srv.createDeploymentFromRepo(ctx, deploymentRequest{repoURL: "https://github.com/example/app.git", repoFullName: "example/app", branch: "main", timeout: manualDeployCloneTimeout}); err == nil {
 		t.Fatal("expected canceled context to fail")
 	}
 	deployments, err := st.ListDeployments(context.Background(), 10)

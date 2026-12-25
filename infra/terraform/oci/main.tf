@@ -1,5 +1,6 @@
 locals {
   availability_domain = var.availability_domain != "" ? var.availability_domain : data.oci_identity_availability_domains.available.availability_domains[0].name
+  data_device         = "/dev/oracleoci/oraclevdb"
   common_tags = {
     Project = "Forge"
   }
@@ -125,28 +126,6 @@ resource "oci_core_security_list" "public" {
   }
 
   ingress_security_rules {
-    description = "Prometheus from admin network"
-    protocol    = "6"
-    source      = var.admin_cidr
-
-    tcp_options {
-      min = 9090
-      max = 9090
-    }
-  }
-
-  ingress_security_rules {
-    description = "Alertmanager from admin network"
-    protocol    = "6"
-    source      = var.admin_cidr
-
-    tcp_options {
-      min = 9093
-      max = 9093
-    }
-  }
-
-  ingress_security_rules {
     description = "Grafana from admin network"
     protocol    = "6"
     source      = var.admin_cidr
@@ -158,13 +137,13 @@ resource "oci_core_security_list" "public" {
   }
 
   ingress_security_rules {
-    description = "Private VCN traffic to control-plane services"
+    description = "Control-plane API from the VCN"
     protocol    = "6"
     source      = var.vcn_cidr
 
     tcp_options {
       min = 8080
-      max = 9108
+      max = 8080
     }
   }
 }
@@ -255,7 +234,7 @@ resource "oci_core_instance" "control_plane" {
 
   create_vnic_details {
     subnet_id        = oci_core_subnet.public.id
-    assign_public_ip = true
+    assign_public_ip = false # oci_core_public_ip.control_plane is the fixed address.
     hostname_label   = "control"
   }
 
@@ -272,6 +251,46 @@ resource "oci_core_instance" "control_plane" {
   metadata = {
     ssh_authorized_keys = file(var.ssh_public_key_path)
   }
+
+  # The newest image changes every few weeks and would replace the machine. Update the system in place instead.
+  lifecycle {
+    prevent_destroy = true
+    ignore_changes  = [source_details[0].source_id]
+  }
+}
+
+# The database lives on its own volume, so it outlives the control-plane machine. 50 GB is the smallest OCI volume.
+resource "oci_core_volume" "data" {
+  availability_domain = local.availability_domain
+  compartment_id      = var.compartment_ocid
+  display_name        = "forge-data"
+  size_in_gbs         = 50
+  freeform_tags       = local.common_tags
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
+resource "oci_core_volume_attachment" "data" {
+  attachment_type = "paravirtualized"
+  instance_id     = oci_core_instance.control_plane.id
+  volume_id       = oci_core_volume.data.id
+  device          = local.data_device
+}
+
+data "oci_core_private_ips" "control_plane" {
+  ip_address = oci_core_instance.control_plane.private_ip
+  subnet_id  = oci_core_subnet.public.id
+}
+
+# DNS records, the webhook URL and the pinned SSH host key all depend on this address.
+resource "oci_core_public_ip" "control_plane" {
+  compartment_id = var.compartment_ocid
+  display_name   = "forge-control-plane"
+  lifetime       = "RESERVED"
+  private_ip_id  = data.oci_core_private_ips.control_plane.private_ips[0].id
+  freeform_tags  = local.common_tags
 }
 
 resource "oci_core_instance" "worker" {
@@ -308,6 +327,11 @@ resource "oci_core_instance" "worker" {
   metadata = {
     ssh_authorized_keys = file(var.ssh_public_key_path)
   }
+
+  # The newest image changes every few weeks and would replace the machine. Update the system in place instead.
+  lifecycle {
+    ignore_changes = [source_details[0].source_id]
+  }
 }
 
 resource "oci_dns_zone" "forge" {
@@ -329,7 +353,7 @@ resource "oci_dns_rrset" "root_a" {
   items {
     domain = var.base_domain
     rtype  = "A"
-    rdata  = oci_core_instance.control_plane.public_ip
+    rdata  = oci_core_public_ip.control_plane.ip_address
     ttl    = 300
   }
 }
@@ -344,17 +368,18 @@ resource "oci_dns_rrset" "wildcard_a" {
   items {
     domain = "*.${var.base_domain}"
     rtype  = "A"
-    rdata  = oci_core_instance.control_plane.public_ip
+    rdata  = oci_core_public_ip.control_plane.ip_address
     ttl    = 300
   }
 }
 
 resource "local_file" "ansible_inventory" {
-  filename = "${path.module}/../ansible/inventory.ini"
+  filename = "${path.module}/../../ansible/inventory.ini"
   content = templatefile("${path.module}/inventory.tpl", {
-    control_plane_public_ip  = oci_core_instance.control_plane.public_ip
+    control_plane_public_ip  = oci_core_public_ip.control_plane.ip_address
     control_plane_private_ip = oci_core_instance.control_plane.private_ip
     worker_private_ip        = oci_core_instance.worker.private_ip
     base_domain              = var.base_domain
+    data_device              = local.data_device
   })
 }

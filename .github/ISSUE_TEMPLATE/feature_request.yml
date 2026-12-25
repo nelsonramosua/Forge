@@ -38,7 +38,7 @@ body:
         - label: Control plane API
         - label: Scheduler
         - label: forge-agent
-        - label: forge-build-runner
+        - label: forge-launcher
         - label: Reverse proxy / Caddy integration
         - label: Observability
         - label: Terraform / Ansible infra

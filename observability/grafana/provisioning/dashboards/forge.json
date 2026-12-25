@@ -41,7 +41,7 @@
       "id": 2,
       "targets": [
         {
-          "expr": "sum by (status) (forge_deployments_total)",
+          "expr": "sum by (status) (forge_deployments)",
           "legendFormat": "{{status}}"
         }
       ],

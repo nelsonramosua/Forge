@@ -26,10 +26,10 @@ dependencies:
       - any-glob-to-any-file:
           - "agent/**"
 
-"area: build-runner":
+"area: launcher":
   - changed-files:
       - any-glob-to-any-file:
-          - "build-runner/**"
+          - "launcher/**"
 
 "area: forge-yaml":
   - changed-files:
@@ -72,5 +72,5 @@ security:
           - ".github/ISSUE_TEMPLATE/security.yml"
           - ".github/workflows/codeql.yml"
           - "agent/**"
-          - "build-runner/**"
+          - "launcher/**"
           - "control-plane/internal/vault/**"

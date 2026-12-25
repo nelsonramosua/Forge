@@ -8,9 +8,9 @@
       aarch64: arm64
       arm64: arm64
     forge_go_checksum_map:
-      "1.26.2":
-        amd64: 990e6b4bbba816dc3ee129eaeaf4b42f17c2800b88a2166c265ac1a200262282
-        arm64: c958a1fe1b361391db163a485e21f5f228142d6f8b584f6bef89b26f66dc5b23
+      "1.26.12":
+        amd64: 625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
+        arm64: f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428
 
 - name: Validate Go download architecture
   ansible.builtin.assert:

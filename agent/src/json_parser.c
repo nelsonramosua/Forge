@@ -1,5 +1,13 @@
 #define _POSIX_C_SOURCE 200809L
 
+/*
+ * Small JSON reader for the C agent's task payloads.
+ *
+ * The agent deliberately avoids a runtime dependency on a larger JSON library;
+ * this parser only implements the JSON types Forge needs and keeps ownership
+ * explicit through json_value_free.
+ */
+
 #include "json_parser.h"
 
 #include <ctype.h>

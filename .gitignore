@@ -24,7 +24,9 @@ infra/terraform/**/*.tfstate
 infra/terraform/**/*.tfstate.*
 infra/terraform/**/*.tfvars
 infra/terraform/**/*.tfvars.json
+infra/terraform/**/backend.hcl
 !infra/terraform/**/*.tfvars.example
 *.pem
 *.key
 .ansible/
+launcher/target/

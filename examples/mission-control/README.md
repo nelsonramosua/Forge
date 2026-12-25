@@ -31,6 +31,8 @@ Create a public repository with these files, then point your webhook at:
 https://YOUR_BASE_DOMAIN/api/v1/webhook/github
 ```
 
+Use the webhook secret of your repository, which the admin console shows.
+
 The app will deploy at:
 
 ```text

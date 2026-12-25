@@ -32,6 +32,8 @@ GitHub push webhook pointing to Forge:
 https://YOUR_BASE_DOMAIN/api/v1/webhook/github
 ```
 
+Use the webhook secret of your repository, which the admin console shows.
+
 The deployed app will be available at:
 
 ```text

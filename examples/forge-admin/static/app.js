@@ -157,6 +157,7 @@ function renderRepos() {
     td(row, credentialLabel(repo));
     const owner = repoOwner(repo.repo);
     actionCell(row, [
+      button('Webhook secret', 'show-webhook-secret', {repo: repo.repo}),
       button('Set repo token', 'set-credential', {repo: repo.repo}),
       owner ? button('Set owner token', 'set-owner-credential', {owner}) : null,
       repo.credential_scope === 'repo' ? button('Delete repo token', 'delete-credential', {repo: repo.repo}, true) : null,
@@ -432,6 +433,12 @@ async function runAction(action, data) {
   }
   if (action === 'stop-deployment' && await confirmAction('Stop or cancel deployment', `Stop or cancel deployment ${data.deployment}?`)) {
     await api(`/api/v1/deployments/${data.deployment}`, {method: 'DELETE'});
+  }
+  if (action === 'show-webhook-secret') {
+    const [owner, name] = data.repo.split('/');
+    const result = await api(`/api/v1/repos/${owner}/${name}/webhook-secret`);
+    await confirmAction(`Webhook secret for ${data.repo}`, result.secret);
+    return;
   }
   if (action === 'set-credential') {
     const token = await promptValue(`GitHub token for ${data.repo}`);

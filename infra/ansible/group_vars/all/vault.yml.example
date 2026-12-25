@@ -1,5 +1,7 @@
 vault_forge_master_key: "replace-with-32-byte-base64-key"
-vault_forge_agent_token: "replace-with-random-hex-token"
+# One token per worker, keyed by its inventory name.
+vault_forge_agent_tokens:
+  forge-worker-1: "replace-with-random-hex-token"
 vault_forge_admin_token: "replace-with-random-hex-token"
 vault_forge_github_webhook_secret: "replace-with-random-hex-secret"
 # Optional: required only when forge_caddy_dns_cloudflare_enabled=true.
@@ -10,4 +12,6 @@ vault_cloudflare_api_token: "replace-with-cloudflare-api-token"
 #   - YOUR_GITHUB_USER/YOUR_REPO
 forge_allowed_repos:
   - YOUR_GITHUB_USER/YOUR_REPO
+# Receives Alertmanager's webhook JSON. To deploy without alerts, remove it and set forge_alerts_disabled: true.
+vault_forge_alert_webhook_url: "https://alerts.example.com/forge"
 vault_grafana_admin_password: "replace-with-strong-password"

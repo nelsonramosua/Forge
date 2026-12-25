@@ -1,5 +1,22 @@
 ansible_python_interpreter: /usr/bin/python3
 
+forge_user: forge
+forge_source_dir: /opt/forge-src
+forge_go_version: "1.26.12"
+forge_go_root: /usr/local/go
+forge_rust_version: "1.94.0"
+forge_rust_root: /usr/local/rust
+
+# Limits of the control-plane service, so that a leak ends in a restart instead of taking the machine down.
+forge_control_plane_memory_max: 512M
+
+# Upper limits for what one worker may offer. A worker with less reports its real capacity.
+# Set these per host in the inventory when workers differ.
+forge_agent_max_cpu: 4
+forge_agent_max_memory_bytes: 25769803776
+
+# With more than one worker, set forge_agent_admin_app: true on each host that may run the admin console, because that app holds the admin token.
+
 # Put deployment-specific values in an ignored file such as
 # infra/ansible/group_vars/all/main.local.yml.
 #
@@ -15,6 +32,9 @@ ansible_python_interpreter: /usr/bin/python3
 # Reserve admin.BASE_DOMAIN for the Forge admin console repository.
 #
 # forge_admin_app_repo: YOUR_GITHUB_USER/YOUR_ADMIN_REPO
+
+# Alerts go to vault_forge_alert_webhook_url. Set this to true to deploy without a receiver.
+forge_alerts_disabled: false
 
 # Enable Caddy ACME DNS-01 challenge via Cloudflare.
 # Requires vault_cloudflare_api_token in vault.yml with Zone.DNS:Edit and Zone.Zone:Read.

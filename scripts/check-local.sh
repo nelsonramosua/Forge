@@ -6,4 +6,5 @@ make build
 make test
 go test -race ./...
 go vet ./...
-./bin/forge-build-runner --workdir /tmp --cgroup smoke -- /bin/sh -lc /bin/true
+python3 -m unittest discover tests/console
+cargo clippy --locked --manifest-path launcher/Cargo.toml --all-targets -- -D warnings

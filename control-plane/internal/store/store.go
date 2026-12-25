@@ -3,7 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
-	"errors"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	_ "embed"
 	_ "modernc.org/sqlite"
 )
 
@@ -44,6 +43,7 @@ type Deployment struct {
 	AssignedAgentID string    `json:"assigned_agent_id"`
 	Host            string    `json:"host"`
 	TargetPort      int       `json:"target_port"`
+	AgentState      string    `json:"-"`
 	CreatedAt       time.Time `json:"created_at"`
 	UpdatedAt       time.Time `json:"updated_at"`
 }
@@ -116,13 +116,27 @@ type scanner interface {
 	Scan(dest ...interface{}) error
 }
 
-var ErrTaskAlreadyCompleted = errors.New("task already completed")
-
+// Open creates the SQLite store, enables the connection-level pragmas in
+// sqliteDSN, and applies every embedded migration. Forge keeps this path
+// dependency-light on purpose: SQLite WAL is enough for a single-node control
+// plane while still allowing concurrent readers.
 func Open(path string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0750); err != nil {
 		return nil, err
 	}
 	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	// SQLite gives the WAL and shared-memory files the mode of the database, so this covers them too.
+	file, err := os.OpenFile(absPath, os.O_CREATE|os.O_RDWR, 0600) // #nosec G304 -- the operator chooses this path.
+	if err != nil {
+		return nil, err
+	}
+	err = file.Chmod(0600)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -134,29 +148,16 @@ func Open(path string) (*Store, error) {
 	db.SetMaxIdleConns(4)
 
 	s := &Store{db: db}
-	if _, err := s.db.ExecContext(context.Background(), schemaSQL); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if _, err := s.db.ExecContext(context.Background(), repoCredentialsMigrationSQL); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if _, err := s.db.ExecContext(context.Background(), observabilityMigrationSQL); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if _, err := s.db.ExecContext(context.Background(), deploymentRetryMigrationSQL); err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if _, err := s.db.ExecContext(context.Background(), allowedReposMigrationSQL); err != nil {
+	if err := s.migrate(context.Background()); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	return s, nil
 }
 
+// sqliteDSN encodes the durability and concurrency assumptions for Forge's
+// state layer. WAL gives readers a non-blocking view while writes stay
+// serialized; busy_timeout absorbs short writer contention during scheduling.
 func sqliteDSN(path string) string {
 	u := url.URL{Scheme: "file", Path: path}
 	q := u.Query()
@@ -164,6 +165,8 @@ func sqliteDSN(path string) string {
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
+	// Every transaction writes. Taking the write lock at the start keeps what it reads valid until it commits.
+	q.Set("_txlock", "immediate")
 	u.RawQuery = q.Encode()
 	return u.String()
 }
@@ -188,12 +191,33 @@ ON CONFLICT(id) DO UPDATE SET
 	return err
 }
 
-func (s *Store) UpdateAgentHeartbeat(ctx context.Context, id string, address string, cpuUsed float64, memoryUsed int64) error {
+// UpdateAgentHeartbeat records that an agent is alive and returns false if it never registered.
+func (s *Store) UpdateAgentHeartbeat(ctx context.Context, id string, cpuUsed float64, memoryUsed int64) (bool, error) {
 	now := timestamp(time.Now())
-	_, err := s.db.ExecContext(ctx, `
-UPDATE agents SET address=?, cpu_used=?, memory_used=?, status='online', last_seen=?, updated_at=? WHERE id=?;
-`, address, cpuUsed, memoryUsed, now, now, id)
-	return err
+	result, err := s.db.ExecContext(ctx, `
+UPDATE agents SET cpu_used=?, memory_used=?, status='online', last_seen=?, updated_at=? WHERE id=?;
+`, cpuUsed, memoryUsed, now, now, id)
+	if err != nil {
+		return false, err
+	}
+	updated, err := result.RowsAffected()
+	return updated > 0, err
+}
+
+// RenewLease keeps a task and its deployment from expiring while its agent works on it.
+func (s *Store) RenewLease(ctx context.Context, agentID string, taskID int64) error {
+	now := timestamp(time.Now())
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `UPDATE tasks SET updated_at=? WHERE id=? AND agent_id=? AND status='in_progress';`, now, taskID, agentID)
+		if err != nil {
+			return err
+		}
+		if updated, err := result.RowsAffected(); err != nil || updated == 0 {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE deployments SET updated_at=? WHERE id=(SELECT deployment_id FROM tasks WHERE id=?) AND status IN ('building', 'deploying');`, now, taskID)
+		return err
+	})
 }
 
 func (s *Store) OnlineAgents(ctx context.Context, cutoff time.Time) ([]Agent, error) {
@@ -217,15 +241,24 @@ func (s *Store) GetAgent(ctx context.Context, id string) (Agent, bool, error) {
 	return agent, true, nil
 }
 
+// CreateDeployment stores a deployment without checking who owns the app name; requests from repositories go through CreateDeploymentForRepo.
 func (s *Store) CreateDeployment(ctx context.Context, d Deployment) (Deployment, error) {
+	return insertDeployment(ctx, s.db, d)
+}
+
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func insertDeployment(ctx context.Context, db execer, d Deployment) (Deployment, error) {
 	now := timestamp(time.Now())
 	if d.Status == "" {
 		d.Status = "pending"
 	}
-	result, err := s.db.ExecContext(ctx, `
-INSERT INTO deployments(app_name, repo_url, commit_sha, branch, status, config_json, assigned_agent_id, host, target_port, created_at, updated_at)
-VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-`, d.AppName, d.RepoURL, d.CommitSHA, d.Branch, d.Status, d.ConfigJSON, d.AssignedAgentID, d.Host, d.TargetPort, now, now)
+	result, err := db.ExecContext(ctx, `
+INSERT INTO deployments(app_name, repo_url, commit_sha, branch, status, config_json, assigned_agent_id, host, target_port, agent_state, created_at, updated_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+`, d.AppName, d.RepoURL, d.CommitSHA, d.Branch, d.Status, d.ConfigJSON, d.AssignedAgentID, d.Host, d.TargetPort, d.AgentState, now, now)
 	if err != nil {
 		return Deployment{}, err
 	}
@@ -239,7 +272,7 @@ VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
 }
 
 func (s *Store) ListDeploymentsByStatus(ctx context.Context, status string) ([]Deployment, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT * FROM deployments WHERE status=? ORDER BY created_at ASC;`, status)
+	rows, err := s.db.QueryContext(ctx, `SELECT * FROM deployments WHERE status=? ORDER BY id ASC;`, status)
 	if err != nil {
 		return nil, err
 	}
@@ -283,158 +316,12 @@ func (s *Store) HasRunningDeploymentHost(ctx context.Context, host string) (bool
 	return true, nil
 }
 
-func (s *Store) HasRunningDeploymentApp(ctx context.Context, appName string) (bool, error) {
-	var id int64
-	err := s.db.QueryRowContext(ctx, `SELECT id FROM deployments WHERE app_name=? AND status='running' LIMIT 1;`, appName).Scan(&id)
-	if err == sql.ErrNoRows {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func (s *Store) UpdateDeploymentAssignment(ctx context.Context, id int64, agentID string, status string) error {
-	if status == "" {
-		status = "building"
-	}
-	current, err := s.deploymentStatusByID(ctx, id)
-	if err != nil {
-		return err
-	}
-	if current != "pending" {
-		return fmt.Errorf("invalid deployment status transition %q -> %q", current, status)
-	}
-	now := timestamp(time.Now())
-	result, err := s.db.ExecContext(ctx, `UPDATE deployments SET assigned_agent_id=?, status=?, updated_at=? WHERE id=? AND status='pending';`, agentID, status, now, id)
-	if err != nil {
-		return err
-	}
-	updated, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if updated == 0 {
-		return fmt.Errorf("deployment %d changed while updating assignment", id)
-	}
-	return nil
-}
-
-func (s *Store) UpdateDeploymentStatus(ctx context.Context, id int64, status string) error {
-	current, err := s.deploymentStatusByID(ctx, id)
-	if err != nil {
-		return err
-	}
-	if !deploymentStatusTransitionAllowed(current, status) {
-		return fmt.Errorf("invalid deployment status transition %q -> %q", current, status)
-	}
-	now := timestamp(time.Now())
-	result, err := s.db.ExecContext(ctx, `UPDATE deployments SET status=?, updated_at=? WHERE id=? AND status=?;`, status, now, id, current)
-	if err != nil {
-		return err
-	}
-	updated, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if updated == 0 {
-		return fmt.Errorf("deployment %d changed while updating status", id)
-	}
-	return nil
-}
-
-func (s *Store) SetDeploymentTargetPort(ctx context.Context, id int64, port int) error {
-	now := timestamp(time.Now())
-	_, err := s.db.ExecContext(ctx, `UPDATE deployments SET target_port=?, updated_at=? WHERE id=?;`, port, now, id)
-	return err
-}
-
-func (s *Store) MarkDeploymentRunning(ctx context.Context, id int64, port int) error {
-	current, err := s.deploymentStatusByID(ctx, id)
-	if err != nil {
-		return err
-	}
-	if current != "deploying" && current != "running" {
-		return fmt.Errorf("invalid deployment status transition %q -> running", current)
-	}
-	now := timestamp(time.Now())
-	result, err := s.db.ExecContext(ctx, `UPDATE deployments SET status='running', target_port=?, updated_at=? WHERE id=? AND status=?;`, port, now, id, current)
-	if err != nil {
-		return err
-	}
-	updated, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if updated == 0 {
-		return fmt.Errorf("deployment %d changed while marking running", id)
-	}
-	return nil
-}
-
-func (s *Store) deploymentStatusByID(ctx context.Context, id int64) (string, error) {
-	var status string
-	if err := s.db.QueryRowContext(ctx, `SELECT status FROM deployments WHERE id=? LIMIT 1;`, id).Scan(&status); err != nil {
-		return "", err
-	}
-	return status, nil
-}
-
-func deploymentStatusTransitionAllowed(current, next string) bool {
-	if current == next {
-		return true
-	}
-	switch next {
-	case "building":
-		return current == "pending"
-	case "deploying":
-		return current == "building"
-	case "running":
-		return current == "deploying"
-	case "stopping":
-		return current == "running"
-	case "stopped":
-		return current == "stopping"
-	case "failed":
-		return current == "pending" || current == "building" || current == "deploying" || current == "running" || current == "stopping"
-	case "pending":
-		return current == "failed" || current == "stopped"
-	default:
-		return false
-	}
-}
-
-func (s *Store) LatestRunningDeploymentByHostExcluding(ctx context.Context, host string, excludedID int64) (Deployment, bool, error) {
-	deployments, err := s.RunningDeploymentsByHostExcluding(ctx, host, excludedID)
-	if err != nil {
-		return Deployment{}, false, err
-	}
-	if len(deployments) == 0 {
-		return Deployment{}, false, nil
-	}
-	return deployments[0], true, nil
-}
-
-func (s *Store) RunningDeploymentsByHostExcluding(ctx context.Context, host string, excludedID int64) ([]Deployment, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT * FROM deployments
-WHERE host=? AND status='running' AND id != ?
-ORDER BY updated_at DESC, id DESC;
-`, host, excludedID)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	return scanDeployments(rows)
-}
-
 func (s *Store) UsedTargetPorts(ctx context.Context, agentID string) (map[int]bool, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT target_port FROM deployments
 WHERE assigned_agent_id=?
   AND target_port > 0
-  AND status IN ('building', 'deploying', 'running');
+  AND (agent_state='started' OR status IN ('building', 'deploying', 'running', 'stopping'));
 `, agentID)
 	if err != nil {
 		return nil, err
@@ -479,7 +366,7 @@ func (s *Store) ClaimNextTask(ctx context.Context, agentID string) (*Task, error
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	row := tx.QueryRowContext(ctx, `SELECT * FROM tasks WHERE agent_id=? AND status='pending' ORDER BY created_at ASC LIMIT 1;`, agentID)
+	row := tx.QueryRowContext(ctx, `SELECT * FROM tasks WHERE agent_id=? AND status='pending' ORDER BY id ASC LIMIT 1;`, agentID)
 	task, err := scanTask(row)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -526,22 +413,6 @@ func (s *Store) ActiveTaskCountsByAgent(ctx context.Context) (map[string]int, er
 	return counts, rows.Err()
 }
 
-func (s *Store) CompleteTask(ctx context.Context, id int64, status string) error {
-	now := timestamp(time.Now())
-	result, err := s.db.ExecContext(ctx, `UPDATE tasks SET status=?, completed_at=?, updated_at=? WHERE id=? AND (completed_at='' OR completed_at IS NULL);`, status, now, now, id)
-	if err != nil {
-		return err
-	}
-	updated, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if updated == 0 {
-		return ErrTaskAlreadyCompleted
-	}
-	return nil
-}
-
 func (s *Store) GetTask(ctx context.Context, id int64) (Task, bool, error) {
 	row := s.db.QueryRowContext(ctx, `SELECT * FROM tasks WHERE id=? LIMIT 1;`, id)
 	task, err := scanTask(row)
@@ -554,9 +425,22 @@ func (s *Store) GetTask(ctx context.Context, id int64) (Task, bool, error) {
 	return task, true, nil
 }
 
+// Action returns the action in the payload, which is "stop" for a stop task and empty for others.
+func (t Task) Action() string {
+	var payload struct {
+		Action string `json:"action"`
+	}
+	_ = json.Unmarshal([]byte(t.PayloadJSON), &payload)
+	return payload.Action
+}
+
 func (s *Store) AddTaskEvent(ctx context.Context, event TaskEvent) (TaskEvent, error) {
+	return addTaskEvent(ctx, s.db, event)
+}
+
+func addTaskEvent(ctx context.Context, db execer, event TaskEvent) (TaskEvent, error) {
 	now := timestamp(time.Now())
-	result, err := s.db.ExecContext(ctx, `
+	result, err := db.ExecContext(ctx, `
 INSERT INTO task_events(task_id, deployment_id, level, message, created_at)
 VALUES(?, ?, ?, ?, ?);
 `, event.TaskID, event.DeploymentID, event.Level, event.Message, now)
@@ -565,7 +449,7 @@ VALUES(?, ?, ?, ?, ?);
 	}
 	event.ID, _ = result.LastInsertId()
 	if event.RequestID != "" {
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO task_event_metadata(task_event_id, request_id, created_at, updated_at) VALUES(?, ?, ?, ?) ON CONFLICT(task_event_id) DO UPDATE SET request_id=excluded.request_id, updated_at=excluded.updated_at;`, event.ID, event.RequestID, now, now); err != nil {
+		if _, err := db.ExecContext(ctx, `INSERT INTO task_event_metadata(task_event_id, request_id, created_at, updated_at) VALUES(?, ?, ?, ?) ON CONFLICT(task_event_id) DO UPDATE SET request_id=excluded.request_id, updated_at=excluded.updated_at;`, event.ID, event.RequestID, now, now); err != nil {
 			return TaskEvent{}, err
 		}
 	}
@@ -573,27 +457,72 @@ VALUES(?, ?, ?, ?, ?);
 	return event, nil
 }
 
+// PruneTaskEventsBefore deletes log lines by their own age, so that an app that has run for months keeps its recent ones.
 func (s *Store) PruneTaskEventsBefore(ctx context.Context, cutoff time.Time) error {
-	_, err := s.db.ExecContext(ctx, `
-DELETE FROM task_events
-WHERE deployment_id IN (
-  SELECT id FROM deployments WHERE updated_at < ?
-);
-`, timestamp(cutoff))
-	return err
+	return s.inTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM task_events WHERE created_at < ?;`, timestamp(cutoff)); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `DELETE FROM task_event_metadata WHERE task_event_id NOT IN (SELECT id FROM task_events);`)
+		return err
+	})
 }
 
+// AppHealth counts apps by whether their newest running deployment is "healthy" or "unhealthy", or "down" if nothing runs and the last deployment failed. Apps that were stopped do not count.
+func (s *Store) AppHealth(ctx context.Context) (map[string]int64, error) {
+	counts := map[string]int64{"healthy": 0, "unhealthy": 0, "down": 0}
+	running, err := s.LatestRunningDeploymentPerApp(ctx)
+	if err != nil {
+		return nil, err
+	}
+	ids, runs := make([]int64, 0, len(running)), make(map[string]bool, len(running))
+	for _, d := range running {
+		ids, runs[d.AppName] = append(ids, d.ID), true
+	}
+	observations, err := s.DeploymentHealthObservationsByDeploymentIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		if observations[id].Status == "unhealthy" {
+			counts["unhealthy"]++
+		} else {
+			counts["healthy"]++
+		}
+	}
+	failed, err := s.FailedCurrentDeployments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range failed {
+		if !runs[d.AppName] {
+			counts["down"]++
+			runs[d.AppName] = true // Count an app with two failed deployments once.
+		}
+	}
+	return counts, nil
+}
+
+// SetSecret stores a secret of a claimed app. Without an owner, the first repository to use the name would receive it.
 func (s *Store) SetSecret(ctx context.Context, secret Secret) error {
 	now := timestamp(time.Now())
-	_, err := s.db.ExecContext(ctx, `
+	result, err := s.db.ExecContext(ctx, `
 INSERT INTO secrets(app_name, key, nonce, ciphertext, created_at, updated_at)
-VALUES(?, ?, ?, ?, ?, ?)
+SELECT ?, ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM apps WHERE name=?)
 ON CONFLICT(app_name, key) DO UPDATE SET
   nonce=excluded.nonce,
   ciphertext=excluded.ciphertext,
   updated_at=excluded.updated_at;
-`, secret.AppName, secret.Key, secret.Nonce, secret.Ciphertext, now, now)
-	return err
+`, secret.AppName, secret.Key, secret.Nonce, secret.Ciphertext, now, now, secret.AppName)
+	if err != nil {
+		return err
+	}
+	if stored, err := result.RowsAffected(); err != nil {
+		return err
+	} else if stored == 0 {
+		return ErrAppUnclaimed
+	}
+	return nil
 }
 
 func (s *Store) GetSecret(ctx context.Context, appName string, key string) (Secret, bool, error) {
@@ -641,11 +570,6 @@ ON CONFLICT(deployment_id) DO UPDATE SET
   checked_at=excluded.checked_at,
   updated_at=excluded.updated_at;
 `, deploymentID, status, reason, now, now)
-	return err
-}
-
-func (s *Store) ClearDeploymentHealthObservation(ctx context.Context, deploymentID int64) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM deployment_health_observations WHERE deployment_id=?;`, deploymentID)
 	return err
 }
 
@@ -699,102 +623,6 @@ LIMIT 1;
 	state.CreatedAt = parseTime(createdAt)
 	state.UpdatedAt = parseTime(updatedAt)
 	return state, true, nil
-}
-
-func (s *Store) UpsertDeploymentRetryState(ctx context.Context, deploymentID int64, attemptCount int, nextRetryAt time.Time, reason string) error {
-	now := timestamp(time.Now())
-	_, err := s.db.ExecContext(ctx, `
-INSERT INTO deployment_retry_state (deployment_id, attempt_count, next_retry_at, last_failure_reason, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?)
-ON CONFLICT(deployment_id) DO UPDATE SET
-	attempt_count=excluded.attempt_count,
-	next_retry_at=excluded.next_retry_at,
-	last_failure_reason=excluded.last_failure_reason,
-	updated_at=excluded.updated_at;
-`, deploymentID, attemptCount, timestamp(nextRetryAt), reason, now, now)
-	return err
-}
-
-func (s *Store) ClearDeploymentRetryState(ctx context.Context, deploymentID int64) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM deployment_retry_state WHERE deployment_id=?;`, deploymentID)
-	return err
-}
-
-func (s *Store) RetryDeployment(ctx context.Context, id int64) error {
-	if err := s.QueueDeploymentRetry(ctx, id); err != nil {
-		return err
-	}
-	return s.ClearDeploymentRetryState(ctx, id)
-}
-
-func (s *Store) QueueDeploymentRetry(ctx context.Context, id int64) error {
-	current, err := s.deploymentStatusByID(ctx, id)
-	if err != nil {
-		return err
-	}
-	if current != "failed" && current != "stopped" {
-		return fmt.Errorf("invalid deployment status transition %q -> pending", current)
-	}
-	now := timestamp(time.Now())
-	result, err := s.db.ExecContext(ctx, `UPDATE deployments SET status='pending', assigned_agent_id='', target_port=0, updated_at=? WHERE id=? AND status IN ('failed', 'stopped');`, now, id)
-	if err != nil {
-		return err
-	}
-	updated, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if updated == 0 {
-		return fmt.Errorf("deployment %d changed while retrying", id)
-	}
-	if err := s.ClearDeploymentHealthObservation(ctx, id); err != nil {
-		return err
-	}
-	return nil
-}
-
-func (s *Store) CancelTasksForDeployment(ctx context.Context, deploymentID int64) error {
-	now := timestamp(time.Now())
-	_, err := s.db.ExecContext(ctx, `UPDATE tasks SET status='failed', completed_at=?, updated_at=? WHERE deployment_id=? AND status IN ('pending', 'in_progress');`, now, now, deploymentID)
-	return err
-}
-
-func (s *Store) StaleDeploymentsByStatuses(ctx context.Context, statuses []string, cutoff time.Time) ([]Deployment, error) {
-	if len(statuses) == 0 {
-		return nil, nil
-	}
-	placeholders := make([]string, len(statuses))
-	args := make([]interface{}, 0, len(statuses)+1)
-	for i, status := range statuses {
-		placeholders[i] = "?"
-		args = append(args, status)
-	}
-	args = append(args, timestamp(cutoff))
-	// #nosec G201 -- the placeholders are generated locally and values remain parameterized.
-	query := fmt.Sprintf(`SELECT * FROM deployments WHERE status IN (%s) AND updated_at < ? ORDER BY updated_at ASC, id ASC;`, strings.Join(placeholders, ","))
-	rows, err := s.db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	return scanDeployments(rows)
-}
-
-func (s *Store) StaleInProgressTasks(ctx context.Context, cutoff time.Time) ([]Task, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT * FROM tasks WHERE status='in_progress' AND updated_at < ? ORDER BY updated_at ASC, id ASC;`, timestamp(cutoff))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	var tasks []Task
-	for rows.Next() {
-		task, err := scanTask(rows)
-		if err != nil {
-			return nil, err
-		}
-		tasks = append(tasks, task)
-	}
-	return tasks, rows.Err()
 }
 
 func (s *Store) TouchTask(ctx context.Context, id int64) error {
@@ -934,7 +762,7 @@ WHERE id = (
   SELECT id
   FROM deployments d2
   WHERE d2.app_name = d.app_name
-  ORDER BY created_at DESC, id DESC
+  ORDER BY id DESC
   LIMIT 1
 )
 ORDER BY app_name ASC;
@@ -955,7 +783,7 @@ WHERE status='running' AND id = (
   FROM deployments d2
   WHERE d2.app_name = d.app_name
     AND d2.status='running'
-  ORDER BY created_at DESC, id DESC
+  ORDER BY id DESC
   LIMIT 1
 )
 ORDER BY app_name ASC;
@@ -1038,7 +866,7 @@ func scanDeployments(rows *sql.Rows) ([]Deployment, error) {
 func scanDeployment(row scanner) (Deployment, error) {
 	var deployment Deployment
 	var createdAt, updatedAt string
-	err := row.Scan(&deployment.ID, &deployment.AppName, &deployment.RepoURL, &deployment.CommitSHA, &deployment.Branch, &deployment.Status, &deployment.ConfigJSON, &deployment.AssignedAgentID, &deployment.Host, &deployment.TargetPort, &createdAt, &updatedAt)
+	err := row.Scan(&deployment.ID, &deployment.AppName, &deployment.RepoURL, &deployment.CommitSHA, &deployment.Branch, &deployment.Status, &deployment.ConfigJSON, &deployment.AssignedAgentID, &deployment.Host, &deployment.TargetPort, &createdAt, &updatedAt, &deployment.AgentState)
 	if err != nil {
 		return Deployment{}, err
 	}
@@ -1107,18 +935,3 @@ func parseTime(value string) time.Time {
 func timestamp(t time.Time) string {
 	return t.UTC().Format(time.RFC3339Nano)
 }
-
-//go:embed migrations/001_initial_schema.sql
-var schemaSQL string
-
-//go:embed migrations/002_repo_credentials.sql
-var repoCredentialsMigrationSQL string
-
-//go:embed migrations/003_observability.sql
-var observabilityMigrationSQL string
-
-//go:embed migrations/004_deployment_retry_state.sql
-var deploymentRetryMigrationSQL string
-
-//go:embed migrations/005_allowed_repos.sql
-var allowedReposMigrationSQL string

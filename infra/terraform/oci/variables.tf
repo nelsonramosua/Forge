@@ -73,7 +73,7 @@ variable "ssh_public_key_path" {
 }
 
 variable "admin_cidr" {
-  description = "CIDR allowed to SSH and reach admin UIs such as Prometheus and Grafana."
+  description = "CIDR allowed to SSH and reach Grafana."
   type        = string
 
   validation {

@@ -1,0 +1,13 @@
+[
+{% for host in groups['workers'] %}
+{% set worker = hostvars[host] %}
+  {
+    "id": {{ host | to_json }},
+    "token_sha256": {{ vault_forge_agent_tokens[host] | hash('sha256') | to_json }},
+    "address": {{ worker.forge_agent_address | to_json }},
+    "cpu": {{ worker.forge_agent_max_cpu }},
+    "memory_bytes": {{ worker.forge_agent_max_memory_bytes }},
+    "admin_app": {{ worker.forge_agent_admin_app | default(groups['workers'] | length == 1) | bool | to_json }}
+  }{{ '' if loop.last else ',' }}
+{% endfor %}
+]

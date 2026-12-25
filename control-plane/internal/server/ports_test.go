@@ -128,24 +128,15 @@ func TestTLSAskAllowsBaseDomainAndRunningDeploymentHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	deployment, err := st.CreateDeployment(ctx, store.Deployment{
+	_, err = st.CreateDeployment(ctx, store.Deployment{
 		AppName:   "release-board",
 		RepoURL:   "https://github.com/example/release-board.git",
 		CommitSHA: "0123456789abcdef0123456789abcdef01234567",
 		Branch:    "main",
-		Status:    "pending",
+		Status:    "running",
 		Host:      "release-board.nforge.space",
 	})
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := st.UpdateDeploymentAssignment(ctx, deployment.ID, "worker-1", "building"); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.UpdateDeploymentStatus(ctx, deployment.ID, "deploying"); err != nil {
-		t.Fatal(err)
-	}
-	if err := st.MarkDeploymentRunning(ctx, deployment.ID, 20000); err != nil {
 		t.Fatal(err)
 	}
 	srv := New(config.Config{BaseDomain: "nforge.space"}, st, nil)

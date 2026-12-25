@@ -1,3 +1,6 @@
+## Reference configuration only.
+## Production deployments install /etc/prometheus/alertmanager.yml from infra/ansible/templates/alertmanager.yml.j2.
+
 route:
   receiver: default
   group_wait: 30s
@@ -6,4 +9,5 @@ route:
 
 receivers:
   - name: default
-    webhook_configs: []
+    webhook_configs:
+      - url: https://alerts.example.com/forge  # placeholder for your receiver

@@ -1,0 +1,71 @@
+- name: Determine Rust download
+  ansible.builtin.set_fact:
+    forge_rust_name: "rust-{{ forge_rust_version }}-{{ ansible_architecture }}-unknown-linux-gnu"
+    forge_rust_checksum: "{{ forge_rust_checksum_map.get(forge_rust_version, {}).get(ansible_architecture, '') }}"
+  vars:
+    forge_rust_checksum_map:
+      "1.94.0":
+        x86_64: e8fa4185f3ef6ae32725ff638b1ecdbff28f5d651dc0b3111e2539350d03b15a
+        aarch64: c6fd6d1c925ed986df3b2c0b89bbc90ce15afb62e4d522a054e7d50c856b3c1a
+
+- name: Validate Rust download
+  ansible.builtin.assert:
+    that: forge_rust_checksum | length == 64
+    fail_msg: "Unsupported Rust download for {{ forge_rust_version }} on {{ ansible_architecture }}"
+
+- name: Check installed Rust toolchain
+  ansible.builtin.command:
+    cmd: "{{ forge_rust_root }}/bin/rustc --version"
+  register: forge_rust_version_check
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Install Rust toolchain
+  when: "('rustc ' ~ forge_rust_version) not in forge_rust_version_check.stdout | default('')"
+  block:
+    - name: Remove previous Rust toolchain
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ forge_rust_root }}"
+        - "/var/tmp/{{ forge_rust_name }}"
+
+    - name: Download Rust toolchain
+      ansible.builtin.get_url:
+        url: "https://static.rust-lang.org/dist/{{ forge_rust_name }}.tar.xz"
+        dest: "/var/tmp/{{ forge_rust_name }}.tar.xz"
+        checksum: "sha256:{{ forge_rust_checksum }}"
+        mode: "0600"
+
+    - name: Unpack Rust toolchain
+      ansible.builtin.unarchive:
+        src: "/var/tmp/{{ forge_rust_name }}.tar.xz"
+        dest: /var/tmp
+        remote_src: true
+        owner: root
+        group: root
+        extra_opts:
+          - "--exclude=*/rust-docs*"
+
+    - name: Install Rust compiler and Cargo
+      ansible.builtin.command:
+        cmd: "./install.sh --prefix={{ forge_rust_root }} --disable-ldconfig --components=rustc,cargo,rust-std-{{ ansible_architecture }}-unknown-linux-gnu"
+        chdir: "/var/tmp/{{ forge_rust_name }}"
+      changed_when: true
+
+    - name: Verify Rust toolchain
+      ansible.builtin.command:
+        cmd: "{{ forge_rust_root }}/bin/rustc --version"
+      register: forge_rust_installed
+      changed_when: false
+      failed_when: "('rustc ' ~ forge_rust_version) not in forge_rust_installed.stdout"
+
+    - name: Remove Rust download
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "/var/tmp/{{ forge_rust_name }}"
+        - "/var/tmp/{{ forge_rust_name }}.tar.xz"

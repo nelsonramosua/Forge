@@ -10,7 +10,7 @@ Include as much detail as you can:
 
 - A description of the vulnerability and its impact
 - Steps to reproduce or a proof-of-concept (redact any real credentials)
-- Which component is affected (`forge-agent`, `control-plane`, `forge-build-runner`, Terraform, etc.)
+- Which component is affected (`forge-agent`, `control-plane`, `forge-launcher`, Terraform, etc.)
 - Your assessment of exploitability (requires valid agent token, requires `AllowLocalRepos=true`, etc.)
 
 I aim to acknowledge reports within **72 hours** and to provide a timeline for a fix within **7 days**.
@@ -23,7 +23,7 @@ The following are **in scope**:
 - HMAC verification of GitHub webhooks.
 - Secret encryption and key handling (`vault` package).
 - SSRF or path traversal via `FORGE_ALLOW_LOCAL_REPOS`.
-- Namespace or cgroup escape in `forge-build-runner`.
+- Namespace or cgroup escape in `forge-launcher`.
 - Privilege escalation from the agent to the host.
 - Information disclosure via API responses or logs.
 
@@ -32,7 +32,6 @@ The following are **out of scope**:
 - Attacks that require physical access to the host.
 - Issues in dependencies that have no available fix.
 - Self-XSS or issues that require the attacker to already have admin-level Forge credentials.
-- `--require-isolation=false` builds (isolation is intentionally disabled in that mode).
 
 ## Supported versions
 
@@ -43,7 +42,7 @@ Only the latest commit on `main` is supported. There are no versioned releases w
 A correctly hardened Forge deployment should have:
 
 - `FORGE_ALLOW_LOCAL_REPOS` unset or `false` in production.
-- `FORGE_REQUIRE_ISOLATION=true` on all workers.
+- `forge-launcher` running on all workers, with Linux 6.5 or newer.
 - Agent and admin tokens generated with a cryptographically secure RNG (`openssl rand -hex 32`).
 - `FORGE_MASTER_KEY` of at least 32 bytes, generated with `openssl rand -base64 32`.
 - Workers in a private subnet with no public IP.

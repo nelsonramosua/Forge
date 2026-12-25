@@ -47,6 +47,9 @@ func main() {
 	}
 }
 
+// scrapeUnixMetrics adapts the agent's local Unix-socket metrics endpoint into
+// the TCP HTTP shape Prometheus expects. The C agent stays private to the host;
+// this Go process is the only externally scraped listener.
 func scrapeUnixMetrics(ctx context.Context, socket string) ([]byte, error) {
 	dialer := net.Dialer{Timeout: 2 * time.Second}
 	conn, err := dialer.DialContext(ctx, "unix", socket)

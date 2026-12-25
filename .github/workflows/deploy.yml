@@ -56,7 +56,7 @@ jobs:
 
       - uses: actions/setup-go@v6
         with:
-          go-version: "1.26.2"
+          go-version: "1.26.12"
           cache: true
 
       - name: Validate AWS deploy role
@@ -146,21 +146,23 @@ jobs:
           printf '%s' "${FORGE_SSH_PRIVATE_KEY}" | sed 's/\\n/\n/g' | tr -d '\r' > ~/.ssh/forge_deploy
           printf '\n' >> ~/.ssh/forge_deploy
           chmod 600 ~/.ssh/forge_deploy
-          control_host="${{ secrets.FORGE_CONTROL_PLANE_IP }}"
-          reachable=0
-          for _ in $(seq 1 6); do
-            if ssh-keyscan -T 10 -H "${control_host}" >> ~/.ssh/known_hosts 2>/dev/null; then
-              reachable=1
-              break
+
+      # Asking the network for the keys at this point would trust whoever answers.
+      - name: Pin SSH host keys
+        env:
+          KNOWN_HOSTS: ${{ secrets.FORGE_SSH_KNOWN_HOSTS }}
+          CONTROL_PLANE_IP: ${{ secrets.FORGE_CONTROL_PLANE_IP }}
+          WORKER_IP: ${{ secrets.FORGE_WORKER_IP }}
+        run: |
+          printf '%s\n' "${KNOWN_HOSTS}" | sed 's/\\n/\n/g' | tr -d '\r' > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          for host in "${CONTROL_PLANE_IP}" "${WORKER_IP}"; do
+            if [ -n "${host}" ] && ! ssh-keygen -F "${host}" -f ~/.ssh/known_hosts >/dev/null; then
+              echo "::error::FORGE_SSH_KNOWN_HOSTS has no key for one of the hosts."
+              echo "::error::See 'Host keys' in docs/operations.md."
+              exit 1
             fi
-            sleep 5
           done
-          if [ "${reachable}" -ne 1 ]; then
-            echo "::error::Cannot reach control-plane SSH at FORGE_CONTROL_PLANE_IP:22."
-            echo "::error::Check the secret value, instance state, and the AWS admin_cidr/security group."
-            echo "::error::GitHub-hosted runners need SSH ingress or deploy must run from a reachable self-hosted runner/VPN."
-            exit 1
-          fi
 
       - name: Validate SSH private key
         run: |
@@ -181,7 +183,8 @@ jobs:
               -o StrictHostKeyChecking=yes \
               -o ConnectTimeout=15 \
               ubuntu@"${{ secrets.FORGE_CONTROL_PLANE_IP }}" true; then
-            echo "::error::SSH reached the control plane, but the key was rejected."
+            echo "::error::Cannot log in to the control plane."
+            echo "::error::Check the instance, FORGE_CONTROL_PLANE_IP and that its host key is the one in FORGE_SSH_KNOWN_HOSTS."
             echo "::error::FORGE_SSH_PRIVATE_KEY must match the EC2 key pair authorized for the ubuntu user."
             exit 1
           fi
@@ -206,7 +209,7 @@ jobs:
               -i ~/.ssh/forge_deploy \
               -o BatchMode=yes \
               -o IdentitiesOnly=yes \
-              -o StrictHostKeyChecking=accept-new \
+              -o StrictHostKeyChecking=yes \
               -o ConnectTimeout=15 \
               -o "ProxyCommand=${proxy_cmd}" \
               ubuntu@"${WORKER_IP}" true; then
@@ -221,7 +224,7 @@ jobs:
         run: |
           control_ssh_args="-o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15"
           worker_ssh_args="-o IdentitiesOnly=yes"
-          worker_ssh_args="${worker_ssh_args} -o StrictHostKeyChecking=accept-new"
+          worker_ssh_args="${worker_ssh_args} -o StrictHostKeyChecking=yes"
           worker_proxy="ssh -i ~/.ssh/forge_deploy"
           worker_proxy="${worker_proxy} -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
           worker_proxy="${worker_proxy} -W %h:%p ubuntu@${{ secrets.FORGE_CONTROL_PLANE_IP }}"
@@ -234,7 +237,8 @@ jobs:
             ansible_ssh_private_key_file=~/.ssh/forge_deploy \
             ansible_ssh_common_args='${control_ssh_args}' \
             forge_base_domain=${{ secrets.FORGE_BASE_DOMAIN }} \
-            forge_control_plane_private_ip=${{ secrets.FORGE_CONTROL_PLANE_PRIVATE_IP }}
+            forge_control_plane_private_ip=${{ secrets.FORGE_CONTROL_PLANE_PRIVATE_IP }} \
+            forge_data_device=${{ vars.FORGE_DATA_DEVICE }}
 
           [workers]
           worker ansible_host=${{ secrets.FORGE_WORKER_IP }} \
@@ -261,13 +265,16 @@ jobs:
           mkdir -p infra/ansible/group_vars/all
           cat > infra/ansible/group_vars/all/vault.yml << EOF
           vault_forge_master_key: "${{ secrets.FORGE_MASTER_KEY }}"
-          vault_forge_agent_token: "${{ secrets.FORGE_AGENT_TOKEN }}"
+          vault_forge_agent_tokens:
+            worker: "${{ secrets.FORGE_AGENT_TOKEN }}"
           vault_forge_admin_token: "${{ secrets.FORGE_ADMIN_TOKEN }}"
           vault_forge_github_webhook_secret: "${{ secrets.FORGE_GITHUB_WEBHOOK_SECRET }}"
           vault_cloudflare_api_token: "${{ secrets.CLOUDFLARE_API_TOKEN }}"
           forge_allowed_repos:
             - ${{ secrets.FORGE_ALLOWED_REPOS }}
           vault_grafana_admin_password: "${{ secrets.GRAFANA_ADMIN_PASSWORD }}"
+          vault_forge_alert_webhook_url: "${{ secrets.FORGE_ALERT_WEBHOOK_URL }}"
+          forge_alerts_disabled: ${{ vars.FORGE_ALERTS_DISABLED == 'true' }}
           EOF
           if [ -n "${CLOUDFLARE_API_TOKEN}" ]; then
             cat > infra/ansible/group_vars/all/main.local.yml << EOF
