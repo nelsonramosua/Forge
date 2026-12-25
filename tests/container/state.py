@@ -7,28 +7,7 @@ import time
 
 import harness
 from harness import Report, http, main_pid, sh, uid_processes, wait_until
-from real import MANIFEST, call, deployment, finish, install, push, reaches, start, webhook_secret
-
-
-def release(app, **changes):
-    """Commits a changed manifest, pushes it and returns the ID of the new deployment."""
-    text = MANIFEST.replace("smokeapp", app)
-    for old, new in changes.values():
-        assert old in text
-        text = text.replace(old, new)
-    code = push(harness.commit(app, {"forge.yaml": text, "version": str(time.time())}), webhook_secret(app), app)
-    assert 200 <= code < 300, code
-    return deployment()["id"]
-
-
-def build(command):
-    """Replaces the build command."""
-    return ("python3 -m venv .venv\n", "python3 -m venv .venv\n    - %s\n" % command)
-
-
-def cancel(number):
-    """Stops a deployment and returns the status code."""
-    return call("/api/v1/deployments/%d" % number, method="DELETE")[0]
+from real import build, cancel, deployment, finish, install, reaches, release, start
 
 
 def serving(number):

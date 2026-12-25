@@ -48,6 +48,7 @@ tests/container/run.sh builds.py       # build limits, timeouts, output, agent c
 tests/container/run.sh state.py        # updates, cancels, killed agent and control plane, crashed app
 tests/container/run.sh backup.py       # backup job and restore
 tests/container/run.sh protocol.py     # heartbeats, lost reports, damaged responses, limits
+tests/container/run.sh two_workers.py  # two workers: spreading, a cut network, revoking one
 tests/container/run.sh trees.py        # hostile and large trees, state that must not pass between apps
 tests/container/run.sh fail_closed.py  # refused requests, and hosts without cgroups, namespaces or a recent kernel
 ```

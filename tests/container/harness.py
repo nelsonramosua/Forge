@@ -229,10 +229,10 @@ class ControlPlane:
         return "\n".join(message for event_task, message in self.events if event_task == task_id)
 
 
-def http(port, path="/health", timeout=8):
+def http(port, path="/health", timeout=8, host="127.0.0.1"):
     """Fetches a path from an app; returns the decoded JSON or None when it is unreachable."""
     try:
-        with urllib.request.urlopen("http://127.0.0.1:%d%s" % (port, path), timeout=timeout) as response:
+        with urllib.request.urlopen("http://%s:%d%s" % (host, port, path), timeout=timeout) as response:
             return json.loads(response.read())
     except Exception:
         return None

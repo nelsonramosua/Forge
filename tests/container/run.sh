@@ -8,7 +8,9 @@ NAME="forge-test-$$"
 STAGE="$(mktemp -d)"
 
 cleanup() {
-  docker rm -f "${NAME}" >/dev/null 2>&1 || true
+  docker rm -f "${NAME}" "${NAME}-peer" >/dev/null 2>&1 || true
+  docker network rm "${NAME}" >/dev/null 2>&1 || true
+  docker volume rm "${NAME}-repos" "${NAME}-peer" >/dev/null 2>&1 || true
   rm -rf "${STAGE}"
 }
 trap cleanup EXIT
@@ -28,12 +30,27 @@ fi
 sed -e 's#{{ forge_control_plane_url }}#http://127.0.0.1:8080#' \
   "${ROOT_DIR}/infra/ansible/templates/forge-agent.service.j2" >"${STAGE}/units/forge-agent.service"
 
-docker run -d --name "${NAME}" --privileged --cgroupns=private \
-  --tmpfs /run --tmpfs /run/lock "${IMAGE}" >/dev/null
-docker cp -q "${STAGE}/." "${NAME}:/forge-test/"
-for _ in $(seq 1 50); do
-  state="$(docker exec "${NAME}" systemctl is-system-running 2>/dev/null || true)"
-  if [[ "${state}" == "running" || "${state}" == "degraded" ]]; then break; fi
-  sleep 0.2
-done
+start() {
+  local name="$1" state
+  shift
+  docker run -d --name "${name}" --privileged --cgroupns=private \
+    --tmpfs /run --tmpfs /run/lock "$@" "${IMAGE}" >/dev/null
+  docker cp -q "${STAGE}/." "${name}:/forge-test/"
+  for _ in $(seq 1 50); do
+    state="$(docker exec "${name}" systemctl is-system-running 2>/dev/null || true)"
+    if [[ "${state}" == "running" || "${state}" == "degraded" ]]; then break; fi
+    sleep 0.2
+  done
+}
+
+if [[ "${SCRIPT}" == "two_workers.py" ]]; then
+  # A second worker on the same network. It shares the test repositories and a socket for commands.
+  docker network create "${NAME}" >/dev/null
+  SHARED=(--network "${NAME}" -v "${NAME}-repos:/srv/repos" -v "${NAME}-peer:/peer")
+  start "${NAME}-peer" "${SHARED[@]}"
+  docker exec -d "${NAME}-peer" python3 /forge-test/peer.py
+  start "${NAME}" "${SHARED[@]}"
+else
+  start "${NAME}"
+fi
 docker exec "${NAME}" python3 -u "/forge-test/${SCRIPT}" "$@"
