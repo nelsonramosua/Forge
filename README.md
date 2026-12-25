@@ -315,6 +315,8 @@ health:
   timeout: 3s             # HTTP connect+read timeout
   retries: 3              # checks before marking failed
 
+data: true                # optional: a directory in $DATA_DIR that outlives deployments
+
 env:                      # secret keys to inject; values stored encrypted in vault
   - DATABASE_URL
   - SECRET_KEY
@@ -364,6 +366,23 @@ scripts/e2e-local.sh
 ```
 
 ---
+
+## Command line
+
+`forge` manages an installation from your own machine. Build it with `make build-cli`, or take it from a release.
+
+```sh
+export FORGE_URL=https://forge.example.com
+export FORGE_ADMIN_TOKEN_FILE=~/.config/forge/token
+
+forge deploy me/shop                  # deploy the newest commit, show its output, fail if it fails
+forge apps
+forge logs shop -f
+forge secrets set shop API_KEY < key.txt
+forge rollback 41
+```
+
+`forge help` lists every command. The token is sent only over HTTPS or to your own machine, and output of apps cannot control your terminal.
 
 ## API reference
 
@@ -435,10 +454,12 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_APP_PORT_END` | — | `39999` | End of app port range |
 | `FORGE_ALLOW_LOCAL_REPOS` | — | `false` | Test-only local repository clone support |
 | `FORGE_MAX_SCHEDULE_BATCH` | — | `20` | Max pending deployments considered per scheduler tick |
+| `FORGE_COMMIT_STATUS` | — | `false` | Show the state of deployments on their commits on GitHub; see [Private Repositories](#private-repositories) |
 | `FORGE_MAX_TASKS_PER_AGENT` | — | `1` | Max active tasks assigned to one agent |
 | `FORGE_CONTROL_PLANE_URL` | — | `http://127.0.0.1:8080` | Agent: control plane URL |
 | `FORGE_AGENT_ID` | — | hostname | Agent: worker ID, as enrolled |
 | `FORGE_AGENT_APP_ROOT` | — | `/var/lib/forge-apps` | Control plane, agent and launcher: deployment trees; every parent must be writable only by root, and both worker units need a matching `ReadWritePaths` |
+| `FORGE_DATA_ROOT` | — | `/var/lib/forge-data` | Launcher: persistent data of the apps; every parent must be writable only by root |
 | `FORGE_LAUNCHER_SOCKET` | — | `/run/forge-launcher/launcher.sock` | Agent and launcher: Unix socket |
 | `FORGE_AGENT_USER` | — | `forge` | Launcher: the only user allowed to connect |
 | `FORGE_BUILD_TIMEOUT` | — | `1800` | Agent: max time for all build commands, in seconds |
@@ -479,7 +500,7 @@ curl -X PUT "https://$FORGE_BASE_DOMAIN/api/v1/apps/APP/secrets/KEY" \
   -d '{"value":"...","repo":"OWNER/REPO"}'
 ```
 
-To move a name to another repository, for example after a rename on GitHub, stop the app and send `DELETE /api/v1/apps/APP`. This also deletes its secrets.
+To move a name to another repository, for example after a rename on GitHub, stop the app and send `DELETE /api/v1/apps/APP`. This also deletes its secrets, and the next owner starts with empty [persistent data](docs/runtime-model.md#persistent-data).
 
 Every repository has its own webhook secret, shown in the admin console and by the API:
 
@@ -513,6 +534,8 @@ curl -X PUT "https://$FORGE_BASE_DOMAIN/api/v1/repos/OWNER/credential" \
 ```
 
 Credential lookup is `owner/repo` first, then `owner`, then unauthenticated clone. Existing repo-level credentials continue to work and override owner-level credentials.
+
+With `FORGE_COMMIT_STATUS=true` (`forge_commit_status` in Ansible), GitHub shows on each commit whether its deployment is in progress, runs or failed. This uses the same credential, which then needs write access to "Commit statuses" beside read access to "Contents". Repositories without a credential, also public ones, get no status. The reason of a failure is not sent, because it can quote the output of the app. An error at GitHub never affects a deployment.
 
 The clean `https://github.com/OWNER/REPO.git` URL remains in deployments and task payloads. Agents request the credential only when they need to clone/fetch the assigned task, and the token is passed to `git` through `GIT_ASKPASS`, not through command arguments.
 

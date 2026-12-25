@@ -41,6 +41,10 @@ type Config struct {
 	AppPortEnd       int
 	AllowedBranches  []string
 	AllowLocalRepos  bool
+	// CommitStatus shows the state of deployments on their commits. The credentials of the repositories need write access to commit statuses.
+	CommitStatus bool
+	// GitHubAPIURL is only changed by tests.
+	GitHubAPIURL     string
 	MaxScheduleBatch int
 	MaxTasksPerAgent int
 }
@@ -70,6 +74,8 @@ func FromEnv() (Config, error) {
 		AllowedRepos:     envList("FORGE_ALLOWED_REPOS"),
 		AllowedBranches:  envList("FORGE_ALLOWED_BRANCHES"),
 		AllowLocalRepos:  envBool("FORGE_ALLOW_LOCAL_REPOS", false),
+		CommitStatus:     envBool("FORGE_COMMIT_STATUS", false),
+		GitHubAPIURL:     "https://api.github.com",
 		MaxScheduleBatch: envInt("FORGE_MAX_SCHEDULE_BATCH", 20),
 		MaxTasksPerAgent: envInt("FORGE_MAX_TASKS_PER_AGENT", 1),
 	}

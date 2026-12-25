@@ -24,6 +24,9 @@ pub struct Launch {
     pub apps_root: PathBuf,
     /// Directory of this deployment.
     pub tree: PathBuf,
+    /// Directory holding the data of every app. The app sees `data` there, or nothing.
+    pub data_root: PathBuf,
+    pub data: Option<PathBuf>,
     /// Directory of the launcher socket, hidden from the app.
     pub runtime_dir: PathBuf,
     /// Directory to use as /tmp. Without one, /tmp is empty and counts towards the memory limit.
@@ -213,6 +216,14 @@ fn filesystem(launch: &Launch) -> Result<(), String> {
     mount(Some(source.as_str()), &launch.tree, NONE, MsFlags::MS_BIND, NONE).map_err(|e| format!("cannot mount the app tree: {e}"))?;
     mount(NONE, &launch.tree, NONE, MsFlags::MS_BIND | MsFlags::MS_REMOUNT | flags, NONE).map_err(|e| format!("cannot restrict the app tree: {e}"))?;
     mount(NONE, root, NONE, MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY | flags, Some("mode=0755,size=64k")).map_err(|e| format!("cannot protect the app root: {e}"))?;
+
+    let data_root = launch.data_root.to_str().ok_or("data root is not valid UTF-8")?;
+    if let Some(data) = &launch.data {
+        mount(Some(data), data_root, NONE, MsFlags::MS_BIND, NONE).map_err(|e| format!("cannot mount the data: {e}"))?;
+        mount(NONE, data_root, NONE, MsFlags::MS_BIND | MsFlags::MS_REMOUNT | flags, NONE).map_err(|e| format!("cannot restrict the data: {e}"))?;
+    } else {
+        mount_tmpfs(data_root, "mode=0000,size=4k")?;
+    }
 
     if let Some(tmp) = &launch.tmp {
         mount(Some(tmp), "/tmp", NONE, MsFlags::MS_BIND, NONE).map_err(|e| format!("cannot mount /tmp: {e}"))?;

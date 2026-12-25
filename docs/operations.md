@@ -61,6 +61,39 @@ ExecStartPost=/usr/bin/aws s3 sync /var/backups/forge s3://YOUR_BUCKET/forge
 
 A copy is useless without `vault_forge_master_key`, which decrypts the app secrets in it. Keep that key in another place.
 
+## Data of apps
+
+The [persistent data](runtime-model.md#persistent-data) of an app is on one worker, in `/var/lib/forge-data/APP/NUMBER`. `forge data APP` shows both. The backup above does not include it.
+
+Do not run other tools as root inside these directories, not even `cp` or `sqlite3`. The app can leave links there that lead to any file of the worker.
+
+**Back up:** stop the app and run this on its worker, then retry the app. To back up without a stop, let the app itself write a copy to somewhere else.
+
+```sh
+sudo tar --numeric-owner -C /var/lib/forge-data -czf APP.tar.gz APP/NUMBER
+```
+
+**Restore:** stop the app, then replace the whole directory and retry the app:
+
+```sh
+sudo mv /var/lib/forge-data/APP/NUMBER /var/lib/forge-data/APP/NUMBER.replaced
+sudo tar --numeric-owner -C /var/lib/forge-data -xzf APP.tar.gz
+```
+
+**When the worker is gone:** remove it from the registry, stop the waiting deployment, run `forge data forget APP` and deploy again. The app starts with empty data on another worker. To bring back a backup, stop the app, look up its new number with `forge data APP`, and put the old directory in the place of the new one on that worker. `OWNER` is 2,000,000,000 plus the new number:
+
+```sh
+sudo install -d -m 0700 /root/restore
+sudo tar --numeric-owner -C /root/restore -xzf APP.tar.gz
+sudo chown -hR OWNER:OWNER /root/restore/APP/OLD_NUMBER
+sudo mv /var/lib/forge-data/APP/NEW_NUMBER /var/lib/forge-data/APP/NEW_NUMBER.replaced
+sudo mv /root/restore/APP/OLD_NUMBER /var/lib/forge-data/APP/NEW_NUMBER
+```
+
+**Free the space:** Forge leaves the files of forgotten data and released apps where they are. Compare the number with `forge data APP` before you delete a directory.
+
+If the directory of an app that had data is missing, for example because a disk is not mounted, the app does not start.
+
 ## Upgrade
 
 Back up first. Then upgrade the control plane before the workers; a new control plane works with workers of the previous release:
@@ -71,6 +104,8 @@ ansible-playbook -i infra/ansible/inventory.ini infra/ansible/playbook.yml --lim
 ```
 
 Upgrading the control plane does not touch running apps. Upgrading a worker restarts its launcher, which stops its apps; the control plane builds and starts them again. This took 75 seconds for one small app in `tests/container/upgrade.py`, which upgrades from v2.0.0. With several workers, upgrade one at a time. There is no upgrade path from v1.0.0.
+
+Use `data: true` only after all workers are upgraded. A worker of an earlier release ignores it and starts the app without its data directory. If that happened, the app does not start after the upgrade, because its data is missing; stop it, run `forge data forget APP` and deploy again.
 
 ## Restore
 
@@ -96,5 +131,7 @@ Deployments made after the backup are unknown to the restored database, and thei
    ```
 
 4. On every worker: `sudo systemctl start forge-launcher forge-agent`
+
+Do not remove `/var/lib/forge-data`: it holds the only copy of the data of the apps. The restored database also restores which directory belongs to which app: an app that got its data after the backup starts with a new, empty one, and an app whose data was forgotten after the backup gets the old one back. Compare `forge data APP` with the directories on the workers before you use the apps again.
 
 The control plane notices that the apps of the backup do not answer, and builds and starts them again. This took two minutes for one small app in `tests/container/backup.py`, which follows these steps. Push again to deploy versions that are newer than the backup.

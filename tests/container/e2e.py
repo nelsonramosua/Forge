@@ -4,7 +4,7 @@ import sys
 
 import harness
 from harness import Report, http, uid_processes, wait_until
-from real import MANIFEST, ROGUE, SECRET, agent_call, call, database, deployment, finish, install, push, start, webhook_secret
+from real import MANIFEST, ROGUE, SECRET, agent_call, call, database, deployment, finish, forge, install, push, start, webhook_secret
 
 report = Report()
 harness.make_repo("smokeapp", {"forge.yaml": MANIFEST})
@@ -15,7 +15,8 @@ report.check("control plane becomes healthy", call("/healthz")[0] == 200)
 harness.start()
 
 commit = harness.COMMITS["smokeapp"]
-report.check("a secret is stored", call("/api/v1/apps/smokeapp/secrets/PROBE_SECRET", {"value": SECRET, "repo": "local/smokeapp"}, method="PUT")[0] == 200)
+report.check("a secret is stored", forge("secrets set smokeapp PROBE_SECRET --repo local/smokeapp", SECRET + "\n")[0] == 0)
+report.check("only its name is listed", forge("secrets smokeapp") == (0, "PROBE_SECRET\n"))
 secret_of = {app: webhook_secret(app) for app in ("smokeapp", "evil")}
 report.check("another repository's webhook secret is rejected", push(commit, secret_of["evil"]) == 401)
 report.check("another repository cannot take the app name", push(harness.COMMITS["evil"], secret_of["evil"], "evil") == 409 and not deployment())
@@ -42,8 +43,11 @@ if current:
     push(commit, secret_of["smokeapp"])
     report.check("a replayed push creates no deployment", deployment().get("id") == current["id"])
     report.check("the app runs under its own UID", len(uid_processes(current["id"])) > 0)
-    code = call("/api/v1/deployments/%d" % current["id"], method="DELETE")[0]
-    report.check("stop is accepted", 200 <= code < 300, code)
+    for name, arguments, wanted in (("apps", "apps", "smokeapp"), ("deployments", "deployments smokeapp", commit[:7]), ("workers", "workers", "test"), ("repositories", "repos", "local/smokeapp"), ("output", "logs smokeapp", "health checks passed")):
+        code, output = forge(arguments)
+        report.check("the command line shows the %s" % name, code == 0 and wanted in output and SECRET not in output, output[-200:] if code or wanted not in output else "")
+    code, output = forge("stop smokeapp")
+    report.check("stop is accepted", code == 0, output)
     report.check("stop leaves no process", wait_until(lambda: not uid_processes(current["id"]), 20))
     report.check("the deployment ends as stopped", wait_until(lambda: deployment().get("status") == "stopped", 20), deployment().get("status"))
 sys.exit(finish(report))

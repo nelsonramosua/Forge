@@ -28,6 +28,7 @@ type worker struct {
 	st      *store.Store
 	id      string
 	token   string
+	data    bool
 }
 
 func newWorker(t *testing.T, caddyURL string) *worker {
@@ -58,8 +59,12 @@ func (w *worker) register() {
 // push creates a deployment as a webhook would, and hands it to an agent if one is free.
 func (w *worker) push() int64 {
 	w.t.Helper()
+	manifest := testForgeConfigJSON(w.t, "app")
+	if w.data {
+		manifest = strings.Replace(manifest, `"data":false`, `"data":true`, 1)
+	}
 	d, err := w.st.CreateDeploymentForRepo(context.Background(), "example/app", "", store.Deployment{
-		AppName: "app", RepoURL: "https://github.com/example/app.git", CommitSHA: strings.Repeat("1", 40), Branch: "main", ConfigJSON: testForgeConfigJSON(w.t, "app"), Host: "app.nforge.space",
+		AppName: "app", RepoURL: "https://github.com/example/app.git", CommitSHA: strings.Repeat("1", 40), Branch: "main", ConfigJSON: manifest, Host: "app.nforge.space",
 	})
 	if err != nil {
 		w.t.Fatal(err)

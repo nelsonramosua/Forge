@@ -135,6 +135,7 @@ func TestLimitsMatchTheWorker(t *testing.T) {
 		"minimum":        func(*Config) {},
 		"most commands":  func(c *Config) { c.Build.Commands = repeat("true", MaxBuildCommands) },
 		"longest":        func(c *Config) { c.Run.Command = strings.Repeat("a", MaxCommandBytes) },
+		"own DATA_DIR":   func(c *Config) { c.Env = []string{"DATA_DIR"} },
 		"most variables": func(c *Config) { c.Env = repeat("A", MaxEnv) },
 	}
 	rejected := map[string]func(*Config){
@@ -145,6 +146,7 @@ func TestLimitsMatchTheWorker(t *testing.T) {
 		"variables":       func(c *Config) { c.Env = repeat("A", MaxEnv+1) },
 		"variable name":   func(c *Config) { c.Env = []string{"A=B"} },
 		"PORT":            func(c *Config) { c.Env = []string{"PORT"} },
+		"DATA_DIR":        func(c *Config) { c.Data, c.Env = true, []string{"DATA_DIR"} },
 		"path with break": func(c *Config) { c.Health.Path = "/\r\nX: y" },
 		"path with space": func(c *Config) { c.Health.Path = "/a b" },
 		"long path":       func(c *Config) { c.Health.Path = "/" + strings.Repeat("a", 255) },

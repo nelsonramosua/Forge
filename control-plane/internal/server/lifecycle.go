@@ -343,7 +343,13 @@ func (s *Server) schedulePending(ctx context.Context) error {
 			continue
 		}
 		// Scheduling is based on the latest heartbeat capacity snapshot plus a per-agent active-task cap to avoid piling builds onto one worker.
-		agent, ok := chooseAgent(agentsWithTaskCapacity(s.eligibleAgents(agents, appConfig.Name), activeTasks, s.cfg.MaxTasksPerAgent), appConfig.Resources.CPU, appConfig.Resources.MemoryBytes)
+		eligible := s.eligibleAgents(agents, appConfig.Name)
+		if appConfig.Data {
+			if eligible, err = s.agentsWithData(ctx, eligible, deployment); err != nil {
+				return err
+			}
+		}
+		agent, ok := chooseAgent(agentsWithTaskCapacity(eligible, activeTasks, s.cfg.MaxTasksPerAgent), appConfig.Resources.CPU, appConfig.Resources.MemoryBytes)
 		if !ok {
 			continue
 		}
@@ -356,8 +362,8 @@ func (s *Server) schedulePending(ctx context.Context) error {
 			return err
 		}
 		changed, err := s.store.AssignDeployment(ctx, deployment.ID, agent.ID, string(payloadJSON))
-		if errors.Is(err, store.ErrWrongState) {
-			continue // It was cancelled in the meantime.
+		if errors.Is(err, store.ErrWrongState) || errors.Is(err, store.ErrDataElsewhere) {
+			continue // It was cancelled in the meantime, or has to wait for its worker.
 		}
 		if err != nil {
 			return err

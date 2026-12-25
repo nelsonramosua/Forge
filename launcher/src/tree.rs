@@ -34,15 +34,20 @@ pub struct Trees {
 
 type Links = HashMap<(u64, u64), (libc::nlink_t, libc::nlink_t)>;
 
-impl Trees {
-    /// Opens the root and refuses it when anyone but root could swap a parent directory.
-    pub fn open(root: PathBuf) -> Result<Self, String> {
-        for dir in root.ancestors() {
-            let meta = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-            if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
-                return Err(format!("{} must be a directory that only root can write to", dir.display()));
-            }
+/// Refuses a directory when anyone but root could swap it or one of its parents.
+pub fn check_root(root: &Path) -> Result<(), String> {
+    for dir in root.ancestors() {
+        let meta = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+            return Err(format!("{} must be a directory that only root can write to", dir.display()));
         }
+    }
+    Ok(())
+}
+
+impl Trees {
+    pub fn open(root: PathBuf) -> Result<Self, String> {
+        check_root(&root)?;
         Ok(Self { root })
     }
 
@@ -77,8 +82,8 @@ impl Trees {
         create().map_err(|e| format!("cannot create {}: {e}", path.display()))
     }
 
-    /// Gives a checked out tree to the app's UID and then records the commit, so a recorded commit implies a finished handoff.
-    pub fn handoff(&self, target: &Target, commit: &str) -> Result<(), String> {
+    /// Gives a checked out tree to `owner`, the UID of the app, and then records the commit, so a recorded commit implies a finished handoff.
+    pub fn handoff(&self, target: &Target, owner: u32, commit: &str) -> Result<(), String> {
         let path = self.path(target);
         let revision = path.join("revision");
         if fs::symlink_metadata(&revision).is_ok() {
@@ -88,7 +93,7 @@ impl Trees {
         // Nothing is changed before everything has been checked: a chown through an outside hard link cannot be undone safely.
         check_trees(&dirs)?;
         for dir in &dirs {
-            chown_tree(dir, target.uid())?;
+            chown_tree(dir, owner)?;
         }
         let mut file = OpenOptions::new()
             .write(true)

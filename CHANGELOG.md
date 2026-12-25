@@ -1,8 +1,14 @@
 # Changelog
 
-## Unreleased
+## v3.0.0
 
-Every app and build now has a network of its own. To upgrade from v2.0.0, follow "Upgrade" in `docs/operations.md`; the playbook prepares the workers.
+Every app and build now has a network of its own, and apps can keep data. To upgrade from v2.0.0, follow "Upgrade" in `docs/operations.md`; the playbook prepares the workers.
+
+### Added
+
+- `forge`, a command line for the admin API: deploy, follow logs, stop, roll back, and manage secrets and repositories.
+- `data: true` in `forge.yaml` gives an app a directory that outlives its deployments. The app then stays on one worker.
+- `FORGE_COMMIT_STATUS=true` shows the state of a deployment on its commit on GitHub.
 
 ### Breaking changes
 
@@ -17,7 +23,7 @@ Every app and build now has a network of its own. To upgrade from v2.0.0, follow
 
 ### Tests
 
-- Unit tests and fuzzing for the parsers of the agent, and container suites for two workers, app networks and the upgrade from v2.0.0.
+- Unit tests and fuzzing for the parsers of the agent, and container suites for two workers, app networks, persistent data and the upgrade from v2.0.0.
 
 ## v2.0.0
 

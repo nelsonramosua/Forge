@@ -17,6 +17,7 @@ mod protocol;
 mod sandbox;
 mod server;
 mod tree;
+mod volume;
 
 use apps::{Apps, Watch};
 use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
@@ -74,6 +75,7 @@ fn run() -> Result<(), String> {
         .ok_or("the socket needs its own directory")?
         .to_path_buf();
     let trees = tree::Trees::open(env_path("FORGE_AGENT_APP_ROOT", "/var/lib/forge-apps"))?;
+    let volumes = volume::Volumes::open(env_path("FORGE_DATA_ROOT", "/var/lib/forge-data"))?;
     let cgroups = cgroup::Cgroups::init()?;
     let networks = network::Networks::init()?;
 
@@ -84,7 +86,7 @@ fn run() -> Result<(), String> {
     let signals = SignalFd::with_flags(&mask, SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK).map_err(|e| format!("cannot watch signals: {e}"))?;
 
     let listener = server::bind_socket(&socket, agent.gid)?;
-    let mut apps = Apps::new(trees, cgroups, networks, runtime_dir, (agent.uid, agent.gid));
+    let mut apps = Apps::new(trees, volumes, cgroups, networks, runtime_dir, (agent.uid, agent.gid));
     notify_ready();
     log!("ready");
 

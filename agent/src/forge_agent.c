@@ -90,6 +90,8 @@ struct task {
     int port;
     long memory_bytes;
     double cpu;
+    long volume; /* persistent data of the app, or 0 */
+    bool new_volume;
     char *build_commands[MAX_COMMANDS];
     int build_command_count;
     struct env_pair env[MAX_ENV];
@@ -635,6 +637,8 @@ static bool parse_task(const char *json, struct task *task, char *error, size_t 
     const json_value_t *resources = json_object_get(root, "resources");
     task->memory_bytes = task_json_long_default(resources, "memory_bytes", 0);
     task->cpu = task_json_double_default(resources, "cpu", 0.0);
+    task->volume = task_json_long_default(root, "volume", 0);
+    task->new_volume = task_json_long_default(root, "new_volume", 0) != 0;
     task_json_optional_string(root, "action", task->action, sizeof(task->action));
     task_json_optional_string(root, "repo_full_name", task->repo_full_name, sizeof(task->repo_full_name));
     task->repo_credential_required = task_json_long_default(root, "repo_credential_required", 0) != 0;
@@ -910,7 +914,16 @@ static bool launcher_app_name(const struct agent_config *cfg, const struct task 
     return true;
 }
 
-/* Runs a launcher operation that takes a deployment and, optionally, a commit. */
+/* Writes the volume of a task as a field of a launcher request, or nothing if it has none. */
+static const char *volume_field(const struct task *task, char *field, size_t field_len) {
+    field[0] = '\0';
+    if (task->volume > 0) {
+        snprintf(field, field_len, ",\"volume\":{\"id\":%ld,\"new\":%s}", task->volume, task->new_volume ? "true" : "false");
+    }
+    return field;
+}
+
+/* Runs a launcher operation that takes a deployment and, for a handoff, a commit. */
 static json_value_t *launcher_operation(const struct agent_config *cfg, const struct task *task, const char *operation, const char *commit, char *error, size_t error_len) {
     char name[256];
     if (!launcher_app_name(cfg, task, name, sizeof(name))) {
@@ -918,8 +931,10 @@ static json_value_t *launcher_operation(const struct agent_config *cfg, const st
         return NULL;
     }
     char *escaped = json_escape(name);
-    char *request = escaped ? format_json("{\"%s\":{\"target\":{\"app\":\"%s\",\"deployment\":%ld}%s%s%s}}",
+    char volume[64];
+    char *request = escaped ? format_json("{\"%s\":{\"target\":{\"app\":\"%s\",\"deployment\":%ld}%s%s%s%s}}",
                                           operation, escaped, task->deployment_id,
+                                          commit ? volume_field(task, volume, sizeof(volume)) : "",
                                           commit ? ",\"commit\":\"" : "", commit ? commit : "", commit ? "\"" : "") : NULL;
     free(escaped);
     if (!request) {
@@ -947,8 +962,10 @@ static long launcher_start(const struct agent_config *cfg, const struct task *ta
         snprintf(error, error_len, "unexpected deployment directory");
         return -1;
     }
-    char *json = format_json("{\"%s\":{\"work\":{\"memory_bytes\":%ld,\"cpu\":%.3f,\"task_id\":%ld,\"target\":{\"deployment\":%ld,\"app\":\"",
-                             timeout_seconds > 0 ? "build" : "run", task->memory_bytes, task->cpu > 0 ? task->cpu : 1.0, task->id, task->deployment_id);
+    char volume[64];
+    char *json = format_json("{\"%s\":{\"work\":{\"memory_bytes\":%ld,\"cpu\":%.3f,\"task_id\":%ld%s,\"target\":{\"deployment\":%ld,\"app\":\"",
+                             timeout_seconds > 0 ? "build" : "run", task->memory_bytes, task->cpu > 0 ? task->cpu : 1.0, task->id,
+                             volume_field(task, volume, sizeof(volume)), task->deployment_id);
     json = json_format_append(json, "%s%s", name);
     json = json_format_append(json, "%s\"},\"commit\":\"%s", task->commit_sha);
     json = json_format_append(json, "%s\",\"request_id\":\"%s", task->request_id);

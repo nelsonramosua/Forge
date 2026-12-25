@@ -45,6 +45,7 @@ This produces four binaries under `bin/`:
 | Binary | Language | Description |
 |---|---|---|
 | `forge-control-plane` | Go | API server + scheduler |
+| `forge` | Go | Command line for the admin API |
 | `forge-exporter` | Go | Prometheus exporter bridge |
 | `forge-agent` | C11 | Worker agent |
 | `forge-launcher` | Rust | Runs builds and apps in isolation |

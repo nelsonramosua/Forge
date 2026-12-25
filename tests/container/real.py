@@ -64,6 +64,12 @@ def agent_call(token, path, body=None, method="POST"):
     return call(path, body, {"Authorization": "Bearer " + token, "Content-Type": "application/json"}, method)[0]
 
 
+def forge(arguments, secret=""):
+    """Runs the command line tool and returns its status and output."""
+    result = subprocess.run(["/usr/local/bin/forge", *arguments.split()], input=secret, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, env={"FORGE_URL": CONTROL, "FORGE_ADMIN_TOKEN": ADMIN})
+    return result.returncode, result.stdout
+
+
 def database(needle):
     """Tells whether any database file contains these bytes."""
     return any(needle.encode() in open("/srv/control/" + name, "rb").read() for name in os.listdir("/srv/control") if name.startswith("forge.db"))

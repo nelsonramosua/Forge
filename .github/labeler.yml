@@ -19,7 +19,7 @@ dependencies:
   - changed-files:
       - any-glob-to-any-file:
           - "control-plane/**"
-          - "cmd/forge-exporter/**"
+          - "cmd/**"
 
 "area: agent":
   - changed-files:

@@ -8,6 +8,10 @@ pub const MAX_REQUEST: usize = 128 * 1024;
 /// First host UID used for apps; a deployment's UID is this base plus its ID.
 pub const UID_BASE: u32 = 1_000_000_000;
 const MAX_DEPLOYMENT: u32 = 999_999_999;
+/// First host UID used for apps with a volume, right after the range of the deployments.
+const VOLUME_UID_BASE: u32 = 2_000_000_000;
+/// Keeps every UID below 2^31, which some tools need.
+const MAX_VOLUME: u32 = 100_000_000;
 const MAX_ENV: usize = 128;
 /// Longest build timeout, in seconds.
 const MAX_TIMEOUT: u32 = 24 * 60 * 60;
@@ -20,11 +24,21 @@ pub struct Target {
     pub deployment: u32,
 }
 
+/// Persistent data of an app. All its deployments run under the UID of the volume, so that an old and a new version can use the files at the same time.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Volume {
+    pub id: u32,
+    /// Whether the volume may be created. Otherwise a missing one is an error.
+    pub new: bool,
+}
+
 /// What a build command and an app have in common.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Work {
     pub target: Target,
+    pub volume: Option<Volume>,
     pub commit: String,
     pub command: String,
     pub memory_bytes: u64,
@@ -56,7 +70,7 @@ pub enum Request {
     /// Removes whatever is left of a deployment and creates an empty tree for the agent to clone into.
     Prepare { target: Target },
     /// Gives the checked out tree to the app's UID and records its commit. Git never runs on it again.
-    Handoff { target: Target, commit: String },
+    Handoff { target: Target, volume: Option<Volume>, commit: String },
     /// Starts one build command in a tree that was handed over.
     Build(Box<BuildSpec>),
     /// Starts an app from a tree that was handed over.
@@ -71,8 +85,8 @@ pub enum Request {
 
 impl Target {
     /// Returns the UID and GID the app runs under.
-    pub fn uid(&self) -> u32 {
-        UID_BASE + self.deployment
+    pub fn uid(&self, volume: Option<&Volume>) -> u32 {
+        volume.map_or(UID_BASE + self.deployment, Volume::uid)
     }
 
     fn validate(&self) -> Result<(), String> {
@@ -86,6 +100,19 @@ impl Target {
         }
         Ok(())
     }
+}
+
+impl Volume {
+    pub fn uid(&self) -> u32 {
+        VOLUME_UID_BASE + self.id
+    }
+}
+
+fn validate_volume(volume: Option<&Volume>) -> Result<(), String> {
+    if volume.is_some_and(|volume| volume.id == 0 || volume.id > MAX_VOLUME) {
+        return Err("volume id out of range".into());
+    }
+    Ok(())
 }
 
 fn validate_commit(commit: &str) -> Result<(), String> {
@@ -104,6 +131,7 @@ fn valid_env_key(key: &str) -> bool {
 impl Work {
     fn validate(&self) -> Result<(), String> {
         self.target.validate()?;
+        validate_volume(self.volume.as_ref())?;
         validate_commit(&self.commit)?;
         if self.command.is_empty() || self.command.contains('\0') {
             return Err("invalid command".into());
@@ -154,8 +182,9 @@ impl Request {
         let request: Request = serde_json::from_slice(raw).map_err(|e| format!("malformed request at column {}", e.column()))?;
         match &request {
             Request::Prepare { target } | Request::Status { target } | Request::Stop { target } => target.validate()?,
-            Request::Handoff { target, commit } => {
+            Request::Handoff { target, volume, commit } => {
                 target.validate()?;
+                validate_volume(volume.as_ref())?;
                 validate_commit(commit)?;
             }
             Request::Build(spec) => spec.validate()?,
@@ -183,7 +212,23 @@ mod tests {
         let Ok(Request::Run(spec)) = Request::parse(run("", "shop", "7").as_bytes()) else {
             panic!("rejected")
         };
-        assert_eq!(spec.work.target.uid(), UID_BASE + 7);
+        assert_eq!(spec.work.target.uid(spec.work.volume.as_ref()), UID_BASE + 7);
+    }
+
+    #[test]
+    fn a_volume_decides_the_uid() {
+        let with = |volume: &str| Request::parse(run(&format!(",\"volume\":{volume}"), "shop", "7").as_bytes());
+        let Ok(Request::Run(spec)) = with(r#"{"id":5,"new":false}"#) else { panic!("rejected") };
+        assert_eq!(spec.work.target.uid(spec.work.volume.as_ref()), VOLUME_UID_BASE + 5);
+        for volume in [
+            r#"{"id":0,"new":true}"#,
+            r#"{"id":100000001,"new":true}"#,
+            r#"{"id":5}"#,
+            r#"{"id":5,"new":true,"path":"/etc"}"#,
+            "5",
+        ] {
+            assert!(with(volume).is_err(), "{volume}");
+        }
     }
 
     #[test]

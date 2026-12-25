@@ -37,9 +37,14 @@ def processes(where, number):
     return uid_processes(number) if where == "test" else peer("pgrep -u %d" % (1_000_000_000 + number)).split()
 
 
-def release_both():
+def with_data(app):
+    """Asks for persistent data in the manifest."""
+    return "name: %s\n" % app, "name: %s\ndata: true\n" % app
+
+
+def release_both(data=False):
     """Releases both apps at once. A worker builds one app at a time, so each gets one. Returns the deployments by worker."""
-    numbers = [release(app, build=build("sleep 4")) for app in APPS]
+    numbers = [release(app, build=build("sleep 4"), **({"data": with_data(app)} if data else {})) for app in APPS]
     for number in numbers:
         reaches(number, "running", "failed")
     return {worker(number): number for number in numbers}
@@ -80,6 +85,17 @@ back = time.time()
 report.check("the worker comes back", wait_until(lambda: online() == ["peer", "test"], 40), "%.0f s" % (time.time() - back))
 report.check("the old version is stopped once it is back", wait_until(lambda: not processes("peer", first["peer"]) and deployment(first["peer"]).get("status") == "stopped", 90), "%.0f s" % (time.time() - back))
 report.check("the new version still serves", serving(second))
+
+pinned = release_both(data=True)
+report.check("two apps with data go to different workers", sorted(pinned) == ["peer", "test"], pinned)
+if "peer" in pinned:
+    app = deployment(pinned["peer"])["app_name"]
+    peer("ip link set eth0 down")
+    wait_until(lambda: online() == ["test"], 20)
+    waiting = release(app, data=with_data(app))
+    report.check("without its worker the next version waits instead of starting without the data", wait_until(lambda: "waiting for the worker peer" in deployment(waiting).get("health_reason", ""), 15) and deployment(waiting)["status"] == "pending", deployment(waiting).get("health_reason"))
+    peer("ip link set eth0 up")
+    report.check("it goes to that worker once it is back", reaches(waiting, "running", timeout=90) and worker(waiting) == "peer")
 
 third = release_both()
 report.check("the worker gets work again", sorted(third) == ["peer", "test"] and all(serving(number) for number in third.values()), third)

@@ -31,6 +31,8 @@ type Config struct {
 	Resources ResourceConfig `json:"resources" yaml:"resources"`
 	Health    HealthConfig   `json:"health" yaml:"health"`
 	Env       []string       `json:"env" yaml:"env"`
+	// Data gives the app a directory that outlives its deployments. Its path is in DATA_DIR.
+	Data bool `json:"data" yaml:"data"`
 }
 
 type BuildConfig struct {
@@ -159,6 +161,9 @@ func validate(cfg Config) (Config, error) {
 		}
 		if !ValidEnvName(key) {
 			return Config{}, fmt.Errorf("env[%d] must be a name of letters, digits and underscores, and not PORT, which Forge sets", i)
+		}
+		if cfg.Data && key == "DATA_DIR" {
+			return Config{}, fmt.Errorf("env[%d] cannot be DATA_DIR, which Forge sets for an app with data", i)
 		}
 		cfg.Env[i] = key
 	}
