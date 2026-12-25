@@ -34,7 +34,7 @@ pub struct Volume {
 }
 
 /// What a build command and an app have in common.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Work {
     pub target: Target,
@@ -79,7 +79,9 @@ pub enum Request {
     Status { target: Target },
     /// Returns the next chunk of buffered app output.
     Logs {},
-    /// Kills an app or build and removes its tree.
+    /// Starts an app again from now on whenever it ends by itself. Sent once it has passed its health checks.
+    Keep { target: Target },
+    /// Ends an app or build and removes its tree.
     Stop { target: Target },
 }
 
@@ -181,7 +183,7 @@ impl Request {
         // serde errors can quote field values, which may be secrets, so only the position is reported.
         let request: Request = serde_json::from_slice(raw).map_err(|e| format!("malformed request at column {}", e.column()))?;
         match &request {
-            Request::Prepare { target } | Request::Status { target } | Request::Stop { target } => target.validate()?,
+            Request::Prepare { target } | Request::Status { target } | Request::Keep { target } | Request::Stop { target } => target.validate()?,
             Request::Handoff { target, volume, commit } => {
                 target.validate()?;
                 validate_volume(volume.as_ref())?;

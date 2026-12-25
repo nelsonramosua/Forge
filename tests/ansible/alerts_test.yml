@@ -36,6 +36,7 @@ tests:
       - { series: forge_last_backup_timestamp_seconds, values: -144000x90 }
       - { series: 'forge_data_backup_failed{app="shop",volume="7"}', values: 1x90 }
       - { series: forge_agent_disk_free_ratio, values: 0.1x90 }
+      - { series: forge_agent_app_restarts_total, values: 0+1x90 }
     promql_expr_test:
       - expr: count by (alertname) (ALERTS{alertstate="firing"})
         eval_time: 80m
@@ -49,3 +50,4 @@ tests:
           - { labels: '{alertname="ForgeBackupMissing"}', value: 1 }
           - { labels: '{alertname="ForgeDataBackupFailing"}', value: 1 }
           - { labels: '{alertname="ForgeWorkerDiskFull"}', value: 1 }
+          - { labels: '{alertname="ForgeAppsRestarting"}', value: 1 }

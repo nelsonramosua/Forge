@@ -36,7 +36,7 @@
 ## Prevention
 
 - Keep at least two workers online for production.
-- Alert on disk pressure and memory pressure before the agent stops heartbeating.
+- `ForgeWorkerDiskFull` fires below 15 percent of free disk space. Watch the memory of the worker too.
 - Give every worker its own token and an entry in `/etc/forge/agents.json` on the control plane. To revoke a worker, remove its entry and restart the control plane. Its apps start again on the other workers.
 - Shut a revoked machine down. The control plane can no longer reach its agent, so the old copies of the apps keep running there with their secrets.
 - An app stays on a worker that is only offline, because it may still be serving. A new version of the app goes to another worker, and the old one stops when the worker is back.

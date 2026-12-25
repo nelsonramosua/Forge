@@ -44,6 +44,7 @@ The other container tests use a fake control plane and can run at the same time:
 ```sh
 tests/container/run.sh isolation.py    # apps and hostile builds try to reach tokens, secrets, files and processes
 tests/container/run.sh lifecycle.py    # limits, logs, stop, agent and launcher restarts
+tests/container/run.sh resilience.py   # open requests during a stop, crashed apps, apps that keep crashing
 tests/container/run.sh builds.py       # build limits, timeouts, output, agent crash
 tests/container/run.sh state.py        # updates, cancels, killed agent and control plane, crashed app
 tests/container/run.sh backup.py       # backup job and restore

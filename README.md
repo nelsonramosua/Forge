@@ -198,7 +198,9 @@ deployments row: status=pending
     ▼ app is live at https://{app}.{base-domain}
 ```
 
-If health checks fail or the app exits: the launcher kills the whole cgroup, and the agent reports `failed` if this happens before the app is live. The previous deployment keeps its route in that case. A live app fails after three failed probes in a row, and a retry starts it again.
+If the health checks fail or the app exits before it is live, the agent stops what is left and reports `failed`; the previous deployment keeps its route. If a live app exits, the launcher starts it again in the same place after 1, 2, 4, 8 and 16 seconds, without a new build. An app that does not recover fails after three failed probes in a row, and the control plane then builds and starts it again.
+
+A stop, also of the old version after an update, sends `SIGTERM` to every process of the app and kills what is left after 10 seconds, so open requests can finish.
 
 Manual deployments use the same manifest parsing and scheduling path. `POST /api/v1/deployments` validates the repo and branch, resolves HEAD inside the control plane when no commit is supplied, parses `forge.yaml`, creates a pending deployment, and returns the resolved deployment view. Rollbacks create a new deployment from the selected deployment's stored `repo_url` and `commit_sha`, then re-parse `forge.yaml` at that commit.
 
@@ -558,6 +560,7 @@ The `admin` subdomain is reserved. To deploy the bundled admin console at `admin
 | Isolation model | cgroups v2 + Linux namespaces | Docker, containerd | No daemon dependency; exercises Linux primitives directly; no unisolated fallback |
 | Infrastructure | Terraform (AWS + OCI) + Ansible | Docker Compose, k8s | Reproducible cloud infrastructure with clear separation between provisioning and configuration |
 | Updates | Start the new version, switch the route, then stop the old one | Stop first, then start | If the new version fails, the old one never stopped serving |
+| Crashed app | The launcher starts it again from the same tree | A new build each time | Back in seconds instead of after a build; the control plane still takes over when that does not help |
 | Rollback | New deployment of an earlier commit | Keep old processes or build artifacts | Uses the same path as every deployment; costs a rebuild |
 
 ---

@@ -49,9 +49,10 @@ Each child gets an explicit allowlist: git (`PATH`, `LANG`, `HOME`, askpass vari
 - The app is a direct child of the launcher, behind a minimal PID 1 that reaps orphans; when the app exits, the kernel kills the rest of its PID namespace. The launcher waits on a pidfd and logs the exit status. The agent asks for `status` around each health probe: today a dead app is reported healthy if another process answers on its port **[M]**. If the checks fail, the agent calls `stop`, so no process is left behind.
 - **Logs:** the launcher always drains app output into a 64 KiB ring per app, dropping the oldest data, and the agent polls `logs`. An app never blocks on output. Today a hung control plane freezes apps that log, because the agent stops reading their pipe **[M]**. Handing the pipe to the agent was rejected for the same reason.
 - **Builds:** each command is a separate process tree with the app's limits. All commands share one deadline (default 30 minutes), which the launcher enforces with `cgroup.kill`, also after an agent crash **[M]**. Build output is never dropped; the build waits instead **[M]**. A build gets a `/tmp` on disk, because tmpfs would count towards its memory limit.
-- **Stop:** `cgroup.kill`, then wait for `populated 0`, then report success.
+- **Stop:** the launcher writes to a pipe that PID 1 of the app watches. PID 1 sends SIGTERM to all processes of its namespace and waits for all of them, because the shell around an app ends before the app. After 10 s, or once PID 1 has ended, the launcher uses `cgroup.kill`, waits for `populated 0` and reports success. It serves other requests meanwhile **[M]**. Builds are killed at once.
+- **An app ends by itself:** once the agent has sent `keep`, after the health checks, the launcher starts it again from the same tree: after 1, 2, 4, 8 and 16 s, then no more. A run of 10 minutes resets this **[M]**, **[T]** for the reset. An app that was back after about 75 s with a new build now takes 2 s **[M]**. The environment, with the secrets of the app, stays in the memory of the launcher for this.
 - **Agent restarts:** apps keep running, since they belong to the launcher's unit, and the agent resumes polling `logs`. A build in progress is stopped and reported as failed **[M]**.
-- **Launcher stops or crashes:** systemd kills the whole unit cgroup. On SIGTERM it gives apps 4 s and then kills them; the unit sets `TimeoutStopSec=6`. No process was left after a restart or a SIGKILL **[M]**. The existing health reconciliation then marks the deployments `failed`; its automatic retry rebuilds them **[I]**.
+- **Launcher stops or crashes:** on SIGTERM the launcher stops all apps as above, with the same 10 s; the unit sets `KillMode=mixed`, so that no app gets the signal twice, and `TimeoutStopSec=15`. If the launcher crashes, systemd kills the whole unit cgroup. No process was left after a restart or a SIGKILL **[M]**. The existing health reconciliation then marks the deployments `failed`; its automatic retry rebuilds them **[I]**.
 
 ### Privileges
 Six capabilities. Removing any one broke the step shown **[M]**:
@@ -64,7 +65,7 @@ Six capabilities. Removing any one broke the step shown **[M]**:
 | `CHOWN` | `prepare`, `handoff`, and taking over directories before deleting them |
 | `DAC_OVERRIDE` | deleting trees owned by app UIDs |
 
-`CAP_KILL` is not needed, because `cgroup.kill` works without it **[M]**. `SYS_ADMIN` is powerful, so the launcher is trusted code: small, no network, and all input treated as hostile.
+`CAP_KILL` is not needed, because `cgroup.kill` works without it and PID 1 of each app sends SIGTERM **[M]**. `SYS_ADMIN` is powerful, so the launcher is trusted code: small, no network, and all input treated as hostile.
 
 **Why not `systemd-run`?** It covers limits and most of the sandbox, but the agent would need permission to start arbitrary system units, which amounts to root. A privileged broker with a narrow request format is needed anyway. It would also still have to do the handoff and SHA check.
 

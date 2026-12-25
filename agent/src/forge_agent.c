@@ -112,6 +112,7 @@ struct metrics_state {
     long memory_used;
     long memory_capacity;
     int running_processes;
+    long app_restarts;
     time_t last_heartbeat;
 };
 
@@ -1056,6 +1057,7 @@ static bool forward_chunk(const struct agent_config *cfg) {
     }
     pthread_mutex_lock(&metrics.mu);
     metrics.running_processes = (int)task_json_long_default(response, "running", 0);
+    metrics.app_restarts = task_json_long_default(response, "restarts", 0);
     pthread_mutex_unlock(&metrics.mu);
     char *data = json_value_strdup(json_object_get(response, "data"));
     if (!data) {
@@ -1504,6 +1506,10 @@ static int run_app_task(const struct agent_config *cfg, const struct task *task)
         }
         /* Checked again after the probe: if the app died meanwhile, something else answered on its port. */
         if (health_check_once(address, task->port, task->health_path, task->health_timeout_ms) && launcher_app_running(cfg, task, error, sizeof(error))) {
+            /* From here on the launcher starts the app again if it ends. One that never worked fails at once instead. */
+            if (!launcher_simple(cfg, task, "keep", NULL, error, sizeof(error))) {
+                break;
+            }
             complete_task(cfg, task->id, task->request_id, "succeeded", "health checks passed", pid, task->port);
             return 0;
         }
@@ -1697,6 +1703,7 @@ static void *metrics_server_thread(void *arg) {
         long memory_used = metrics.memory_used;
         long memory_cap = metrics.memory_capacity;
         int processes = metrics.running_processes;
+        long restarts = metrics.app_restarts;
         time_t last = metrics.last_heartbeat;
         pthread_mutex_unlock(&metrics.mu);
 
@@ -1713,6 +1720,9 @@ static void *metrics_server_thread(void *arg) {
                     "# HELP forge_agent_processes Running app processes launched by the agent.\n"
                     "# TYPE forge_agent_processes gauge\n"
                     "forge_agent_processes %d\n"
+                    "# HELP forge_agent_app_restarts_total Apps started again after they ended by themselves, since the launcher started.\n"
+                    "# TYPE forge_agent_app_restarts_total counter\n"
+                    "forge_agent_app_restarts_total %ld\n"
                     "# HELP forge_agent_last_heartbeat_seconds Last heartbeat unix timestamp.\n"
                     "# TYPE forge_agent_last_heartbeat_seconds gauge\n"
                     "forge_agent_last_heartbeat_seconds %ld\n"
@@ -1723,6 +1733,7 @@ static void *metrics_server_thread(void *arg) {
                     memory_used,
                     memory_cap,
                     processes,
+                    restarts,
                     (long)last,
                     disk_free_ratio(cfg->app_root));
         int body_len = body ? (int)strlen(body) : 0;

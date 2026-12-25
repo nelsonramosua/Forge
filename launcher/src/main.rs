@@ -14,6 +14,7 @@ mod jobs;
 mod logs;
 mod network;
 mod protocol;
+mod restarts;
 mod sandbox;
 mod server;
 mod tree;

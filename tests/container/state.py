@@ -27,6 +27,7 @@ crashed = release("evil")
 report.check("another app runs", reaches(crashed, "running"))
 sh("kill -9 %s" % " ".join(uid_processes(crashed)), check=True)
 crash_time = time.time()
+report.check("a crashed app is started again without a new build", wait_until(lambda: serving(crashed) and uid_processes(crashed), 10) and deployment(crashed).get("status") == "running", "%.0f s" % (time.time() - crash_time))
 
 slow = release("smokeapp", build=build("sleep 300"))
 report.check("a long build starts", wait_until(lambda: sh("pgrep -u %d -x sleep" % (1_000_000_000 + slow)), 120))
@@ -44,7 +45,6 @@ report.check("a deployment can be cancelled while its app starts", code == 202, 
 report.check("the cancelled app is stopped", reaches(starting, "stopped", timeout=30) and not uid_processes(starting), deployment(starting).get("status"))
 report.check("the running version was not disturbed", serving(second))
 
-report.check("a crashed app is noticed and started again", wait_until(lambda: serving(crashed) and uid_processes(crashed), 110), "%.0f s" % (time.time() - crash_time))
 
 last = release("smokeapp", build=build("sleep 4"))
 wait_until(lambda: sh("pgrep -u %d -x sleep" % (1_000_000_000 + last)), 30)

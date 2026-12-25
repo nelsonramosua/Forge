@@ -4,7 +4,8 @@ use crate::cgroup::{AppCgroup, Cgroups};
 use crate::jobs::Job;
 use crate::logs::{Ring, READ};
 use crate::network::{AppNetwork, Networks};
-use crate::protocol::{Request, Target, Work};
+use crate::protocol::{Request, RunSpec, Target, Work};
+use crate::restarts::Restarts;
 use crate::sandbox::{base_env, spawn, Child, Launch};
 use crate::server::respond;
 use crate::tree::Trees;
@@ -43,6 +44,13 @@ struct App {
     /// Set for build commands, which are killed at this time.
     deadline: Option<Instant>,
     timed_out: bool,
+    started: Instant,
+    /// What to start again if the app ends. Builds have none.
+    spec: Option<Box<RunSpec>>,
+    /// Set once the app has passed its health checks.
+    restarts: Option<Restarts>,
+    /// Set while an app that ended waits for its next start.
+    restart_at: Option<Instant>,
     /// Set while the app may finish its work before it is stopped: the time it is killed, and who waits for that.
     stopping: Option<(Instant, OwnedFd)>,
 }
@@ -59,6 +67,8 @@ pub struct Apps {
     /// Unfinished tree operations, at most one per deployment.
     jobs: BTreeMap<u32, Job>,
     sequence: u64,
+    /// Number of times an app was started again, for the metrics.
+    restarted: u64,
     network_checked: Instant,
 }
 
@@ -112,6 +122,22 @@ impl App {
         self.oom_killed = self.cgroup.oom_killed();
         let cause = if self.oom_killed { " after exceeding its memory limit" } else { "" };
         log!("{}/{} exited with status {code}{cause}", self.target.app, self.target.deployment);
+        if self.stopping.is_none() {
+            self.plan_restart(&format!("the app exited with status {code}{cause}"));
+        }
+    }
+
+    /// Decides when an app that ended starts again, and tells its log.
+    fn plan_restart(&mut self, reason: &str) {
+        let Some(restarts) = &mut self.restarts else { return };
+        let delay = restarts.next(self.started.elapsed());
+        self.restart_at = delay.map(|delay| Instant::now() + delay);
+        let plan = delay.map_or("not started again, because this happened too often".into(), |delay| {
+            format!("starting it again in {} s", delay.as_secs())
+        });
+        // Behind its own last words.
+        self.drain();
+        self.ring.push(format!("forge: {reason}; {plan}\n").as_bytes());
     }
 }
 
@@ -127,6 +153,7 @@ impl Apps {
             apps: BTreeMap::new(),
             jobs: BTreeMap::new(),
             sequence: 0,
+            restarted: 0,
             network_checked: Instant::now(),
         }
     }
@@ -140,11 +167,8 @@ impl Apps {
                 let deadline = Instant::now() + Duration::from_secs(spec.timeout_seconds.into());
                 self.run(spec.work, BTreeMap::new(), None, Some(deadline))
             }
-            Request::Run(spec) => {
-                let mut env = spec.env;
-                env.insert("PORT".into(), spec.port.to_string());
-                self.run(spec.work, env, Some(spec.port), None)
-            }
+            Request::Run(spec) => self.start_app(spec).map_err(|(_, error)| error),
+            Request::Keep { target } => self.keep(&target),
             Request::Prepare { target } => match self.idle(&target).and_then(|()| self.stop(&target)) {
                 Ok(()) => {
                     let (trees, agent, reply) = (self.trees.clone(), self.agent, json!({ "path": self.trees.path(&target) }));
@@ -181,6 +205,66 @@ impl Apps {
                 self.jobs.insert(deployment, job);
             }
             Err((client, error)) => respond(&client, Err(error)),
+        }
+    }
+
+    /// Starts an app and remembers how. A failure gives the description back.
+    fn start_app(&mut self, spec: Box<RunSpec>) -> Result<Value, (Box<RunSpec>, String)> {
+        let mut env = spec.env.clone();
+        env.insert("PORT".into(), spec.port.to_string());
+        match self.run(spec.work.clone(), env, Some(spec.port), None) {
+            Ok(reply) => {
+                if let Some(app) = self.apps.get_mut(&spec.work.target.deployment) {
+                    app.spec = Some(spec);
+                }
+                Ok(reply)
+            }
+            Err(error) => Err((spec, error)),
+        }
+    }
+
+    fn keep(&mut self, target: &Target) -> Result<Value, String> {
+        self.idle(target)?;
+        let app = self.apps.get_mut(&target.deployment).filter(|app| app.target == *target && app.spec.is_some());
+        let app = app.ok_or("this app was not started")?;
+        app.reap(WaitPidFlag::WNOHANG);
+        if app.exit_code.is_some() {
+            return Err("the app has ended".into());
+        }
+        app.restarts.get_or_insert_default();
+        Ok(json!({}))
+    }
+
+    /// Starts an app again that ended by itself, from the same tree and on the same port. It keeps the output that was not read yet.
+    fn restart(&mut self, id: u32) {
+        let Some(mut app) = self.apps.remove(&id) else { return };
+        app.restart_at = None;
+        // Only removes the empty cgroup, whose name the next start needs.
+        let started = app.cgroup.kill().and_then(|()| {
+            let mut spec = app.spec.take().ok_or("this app was not started")?;
+            if let Some(volume) = &mut spec.work.volume {
+                volume.new = false;
+            }
+            self.start_app(spec).map_err(|(spec, error)| {
+                app.spec = Some(spec);
+                error
+            })
+        });
+        match started {
+            Ok(_) => {
+                self.restarted += 1;
+                if let Some(next) = self.apps.get_mut(&id) {
+                    app.drain();
+                    (next.ring, next.served, next.restarts) = (app.ring, app.served, app.restarts);
+                }
+            }
+            Err(error) => {
+                log!("{}/{id}: {error}", app.target.app);
+                // The time since the last start that worked is not a time without problems.
+                app.started = Instant::now();
+                app.plan_restart(&format!("the app could not be started: {error}"));
+                self.apps.insert(id, app);
+            }
         }
     }
 
@@ -259,6 +343,10 @@ impl Apps {
             oom_killed: false,
             deadline,
             timed_out: false,
+            started: Instant::now(),
+            spec: None,
+            restarts: None,
+            restart_at: None,
             stopping: None,
             target,
         };
@@ -287,12 +375,12 @@ impl Apps {
     fn logs(&mut self) -> Value {
         let running = self.apps.values().filter(|app| app.exit_code.is_none() && app.deadline.is_none()).count();
         let Some(app) = self.apps.values_mut().filter(|app| !app.ring.is_empty()).min_by_key(|app| app.served) else {
-            return json!({ "more": false, "running": running });
+            return json!({ "more": false, "running": running, "restarts": self.restarted });
         };
         self.sequence += 1;
         app.served = self.sequence;
         let (data, dropped) = app.ring.take();
-        json!({ "more": true, "running": running, "task_id": app.task_id, "request_id": app.request_id, "data": data, "dropped": dropped })
+        json!({ "more": true, "running": running, "restarts": self.restarted, "task_id": app.task_id, "request_id": app.request_id, "data": data, "dropped": dropped })
     }
 
     /// Asks a running app to end and removes its tree afterwards. Builds have nothing to finish and are killed.
@@ -369,7 +457,7 @@ impl Apps {
         }
     }
 
-    /// Returns the time until the next app or build has to be killed or the network has to be checked.
+    /// Returns the time until the next app or build has to be killed or started again, or the network has to be checked.
     pub fn next_timeout(&self) -> Duration {
         let deadlines = self
             .apps
@@ -377,10 +465,15 @@ impl Apps {
             .filter(|app| app.exit_code.is_none())
             .filter_map(|app| app.deadline.or(app.stopping.as_ref().map(|(end, _)| *end)));
         let next = self.network_checked + NETWORK_CHECK;
-        deadlines.min().map_or(next, |deadline| deadline.min(next)).saturating_duration_since(Instant::now())
+        let starts = self.apps.values().filter_map(|app| app.restart_at);
+        deadlines
+            .chain(starts)
+            .min()
+            .map_or(next, |deadline| deadline.min(next))
+            .saturating_duration_since(Instant::now())
     }
 
-    /// Kills the builds that ran out of time, and completes the stops of apps that have ended or used up theirs.
+    /// Kills the builds that ran out of time, completes the stops of apps that have ended or used up theirs, and starts those again that crashed.
     pub fn expire(&mut self) {
         let now = Instant::now();
         let done = |app: &App| app.stopping.as_ref().is_some_and(|(end, _)| app.exit_code.is_some() || *end <= now);
@@ -393,6 +486,15 @@ impl Apps {
             }
             let target = app.target.clone();
             self.remove(target, client);
+        }
+        let crashed: Vec<u32> = self
+            .apps
+            .iter()
+            .filter(|(_, app)| app.restart_at.is_some_and(|start| start <= now))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in crashed {
+            self.restart(id);
         }
         for app in self
             .apps
