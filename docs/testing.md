@@ -80,7 +80,7 @@ promtool test rules tests/ansible/alerts_test.yml
 `terraform validate` requires `terraform init`; without access to the state use `terraform init -backend=false`.
 If OCI returns NAT or DNS quota errors, use the Free Tier defaults documented in [oci-deploy.md](oci-deploy.md): `create_nat_gateway=false`, `worker_assign_public_ip=true`, `create_dns_zone=false`, and `manage_dns_records=false`.
 If OCI returns `Out of host capacity`, try `infra/terraform/oci/capacity-a1-min.tfvars.example`, then `capacity-e2-control-a1-worker.tfvars.example`.
-If both profiles fail, use `scripts/oci-capacity-loop.sh` to retry periodically.
+If both profiles fail, try again later.
 
 ## OCI Post-Deploy
 

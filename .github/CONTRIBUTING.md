@@ -20,7 +20,7 @@ Thanks for taking the time. This document covers how to set up a development env
 
 | Tool | Minimum version | Required for |
 |---|---|---|
-| Go | 1.21 | Control plane, exporter |
+| Go | 1.26 | Control plane, exporter |
 | GCC | 11 | forge-agent |
 | Rust | 1.85 | forge-launcher |
 | Docker | any | Container tests, including the e2e test |
@@ -91,8 +91,8 @@ The script needs Docker with privileged containers, cgroup v2 and Linux 6.5 or n
 
 - Standard `gofmt` / `goimports` formatting. Run before committing.
 - Error handling: wrap with `fmt.Errorf("context: %w", err)` — do not use bare `errors.New` for errors that cross package boundaries.
-- All DB queries use prepared statements via `modernc.org/sqlite`. Direct string interpolation into SQL is not allowed.
-- Secrets must never appear in log output. Use `slog` structured logging throughout.
+- Pass every value to SQL as a bound parameter. Only constant fragments may be concatenated.
+- Secrets must never appear in log output. Log with the standard `log` package.
 - Tokens compared with `crypto/subtle.ConstantTimeCompare`.
 
 ### C
@@ -100,8 +100,14 @@ The script needs Docker with privileged containers, cgroup v2 and Linux 6.5 or n
 - C11 standard (`-std=c11 -Wall -Wextra -Werror`). All warnings are errors.
 - All buffers have explicit length parameters. Functions that write to a caller-supplied buffer must return `false` / a negative error code if the value would be truncated — silent truncation is not allowed.
 - Error paths must close all open file descriptors and free all heap allocations before returning.
-- `fork()` followed by `exec()` is the only concurrency model in the agent. No dynamic libraries other than libc and libpthread are allowed.
+- The agent uses threads for heartbeats, app logs and metrics, and `fork()` followed by `exec()` only for git. No dynamic libraries other than libc and libpthread are allowed.
 - The JSON parser (`json_parser.c/h`) is the only permitted way to parse JSON in the agent. Do not add ad-hoc string scanning.
+
+### Rust
+
+- `cargo fmt` and `cargo clippy --all-targets -- -D warnings` must pass.
+- `unsafe` only where nothing else works, with a `SAFETY` comment.
+- The launcher runs as root: treat every request and file as hostile, and fail instead of running without isolation.
 
 ### Infra
 

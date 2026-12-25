@@ -33,12 +33,7 @@ Paste both outputs into the secret. Update it when a machine is replaced.
 
 ## Settings of the deploy workflow
 
-| Name | Kind | Value |
-|---|---|---|
-| `FORGE_SSH_KNOWN_HOSTS` | secret | Host keys of both machines, see above |
-| `FORGE_ALERT_WEBHOOK_URL` | secret | Receiver of Alertmanager's webhook JSON |
-| `FORGE_ALERTS_DISABLED` | variable | `true` to deploy without a receiver |
-| `FORGE_DATA_DEVICE` | variable | `terraform output -raw data_device`, or `none` to keep the database on the root disk |
+All secrets and variables are listed in [github-actions-setup.md](github-actions-setup.md).
 
 When you run Ansible yourself, `forge_data_device` comes from the generated inventory and the receiver from `vault_forge_alert_webhook_url`.
 

@@ -1,6 +1,8 @@
 # OCI Deployment Guide
 
-This guide deploys Forge on Oracle Cloud Infrastructure Always Free with two Ampere A1 instances.
+This guide deploys Forge on Oracle Cloud Infrastructure with two Ampere A1 instances.
+
+Check the current Always Free limits in the OCI Console first. The default shapes use 4 OCPUs and 24 GB together. Reports from 2026 put the free allowance at 2 OCPUs and 12 GB, which is what `capacity-a1-min.tfvars.example` uses. Forge has only been tested on x86-64, not on Arm.
 
 ## 1. Local Credentials
 
@@ -120,15 +122,7 @@ terraform -chdir=infra/terraform/oci apply \
 
 The E2 Micro profile is not recommended for the full platform because each VM has only 1 GB RAM. Use it to prove Terraform/networking while waiting for A1 capacity.
 
-If both E2 Micro and A1 return `Out of host capacity`, your home region currently has no Always Free compute capacity available for these shapes. You can keep retrying manually, or run:
-
-```sh
-OCI_CAPACITY_RETRY_SECONDS=300 \
-OCI_CAPACITY_MAX_ATTEMPTS=0 \
-scripts/oci-capacity-loop.sh capacity-e2-control-a1-worker.tfvars.example
-```
-
-`OCI_CAPACITY_MAX_ATTEMPTS=0` means retry forever. Stop with `Ctrl+C`.
+If both E2 Micro and A1 return `Out of host capacity`, your home region currently has no Always Free compute capacity available for these shapes. Try the same command again later.
 
 If `terraform apply` partially created resources before failing, do not manually delete things first. Update `terraform.tfvars`, then run:
 
@@ -217,7 +211,7 @@ ssh -J ubuntu@CONTROL_PLANE_PUBLIC_IP ubuntu@WORKER_PRIVATE_IP 'systemctl status
 
 ## 6. GitHub Webhook
 
-Create a public test repository with `examples/forge.yaml`. Configure GitHub webhook:
+Create a public test repository with the files of `examples/smoke-app`. Configure GitHub webhook:
 
 - Payload URL: `https://BASE_DOMAIN/api/v1/webhook/github`
 - Content type: `application/json`

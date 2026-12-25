@@ -26,7 +26,7 @@
 2. If the node is unavailable, provision a replacement worker with Terraform and rerun Ansible:
    `terraform apply`
    `ansible-playbook -i infra/ansible/inventory.ini infra/ansible/playbook.yml`
-3. Re-send the GitHub webhook or push a no-op commit for deployments that stayed pending longer than the SLO window.
+3. Pending deployments do not expire. They start as soon as a worker with enough free resources is online, so do not send the webhook again.
 
 ## Reading the agent log
 
