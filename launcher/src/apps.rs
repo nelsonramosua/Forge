@@ -235,6 +235,10 @@ impl Apps {
                 return Err(error);
             }
         };
+        if work.volume.is_some() && deadline.is_none() {
+            // Again after the start: one that begins just before a backup must not go unnoticed either.
+            self.volumes.mark_start(&target).unwrap_or_else(|error| log!("{error}"));
+        }
         let pid = child.pid.as_raw();
         let what = if deadline.is_some() { "building" } else { "started" };
         log!("{what} {}/{} as uid {} (pid {pid})", target.app, target.deployment, uid);

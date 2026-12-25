@@ -9,11 +9,12 @@ METRICS="${FORGE_DATA_BACKUP_METRICS:-/var/lib/forge-data-backup/metrics}"
 DAYS="${FORGE_DATA_BACKUP_DAYS:-7}"
 # Longer pauses would make health checks fail.
 PAUSE="${FORGE_DATA_BACKUP_PAUSE:-5}"
+# Seconds for all copies of one volume, so that a huge one does not take the time of the others.
+LONGEST=3600
 UID_BASE=2000000000
 # The archive in progress. Its name does not match the pattern of finished ones.
 NEW="${DIR}/new.tar"
 
-group="$(systemctl show -p ControlGroup --value forge-launcher)"
 frozen=()
 
 log() { echo "forge-data-backup: $*" >&2; }
@@ -26,11 +27,17 @@ thaw() {
   frozen=()
 }
 
+# Lists the cgroups of all deployments. Asked again each time, because the launcher may start or restart during the job.
+app_cgroups() {
+  local group
+  group="$(systemctl show -p ControlGroup --value forge-launcher)"
+  [[ -z "${group}" ]] || printf '%s\n' "/sys/fs/cgroup${group}"/app-*
+}
+
 # Lists the cgroups that hold a process of this UID. The owner of /proc/PID would not do: it is root for a process that hides from debuggers.
 cgroups_of() {
   local cgroup pid
-  [[ -n "${group}" ]] || return 0
-  for cgroup in "/sys/fs/cgroup${group}"/app-*; do
+  for cgroup in $(app_cgroups); do
     while read -r pid; do
       if grep -qs "^Uid:[[:space:]]$1[[:space:]]" "/proc/${pid}/status"; then
         echo "${cgroup}"
@@ -57,29 +64,44 @@ freeze() {
   done
 }
 
-# Writes the current directory to standard output. Arguments: UID, name in the archive, seconds, largest size in KiB.
+# Sets limit and share, in KiB. A tenth of the disk stays free. All archives of one volume may take a quarter of the rest, and a new one exists twice for a moment.
+measure() {
+  local size free
+  read -r size free < <(df --output=size,avail -k "${DIR}" | tail -n 1)
+  free=$((free - size / 10))
+  share=$(((free + $(du -sk "${DIR}" | cut -f 1)) / 4))
+  limit=$((free * 2 / 5 < share ? free * 2 / 5 : share))
+}
+
+# Writes the current directory to standard output. The time limit runs inside setpriv, because this job may not send a signal to another user. Arguments: UID, name in the archive, seconds, largest size in KiB.
 archive() (
+  ulimit -c 0
   ulimit -f "$4"
-  exec timeout "$3" setpriv --reuid="$1" --regid="$1" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
-    tar --create --file=- --numeric-owner --one-file-system --sparse --transform="flags=rh;s,^\.,$2," .
+  exec setpriv --reuid="$1" --regid="$1" --clear-groups --inh-caps=-all --bounding-set=-all --no-new-privs \
+    timeout --kill-after=1 "$3" tar --create --file=- --numeric-owner --one-file-system --sparse --transform="flags=rh;s,^\.,$2," .
 )
 
 # Arguments: app, number.
 backup() {
-  local name="$1/$2" uid=$((UID_BASE + $2)) limit file cgroups again start pause=0
+  local name="$1/$2" uid=$((UID_BASE + $2)) end=$((SECONDS + LONGEST)) file cgroups started start pause=0
   cd "${ROOT}/${name}" || return 1
   if [[ "$(stat -c %u .)" != "${uid}" ]]; then
     log "${name} does not belong to UID ${uid}"
     return 1
   fi
-  # The archive exists twice for a moment, and the disk must not fill up.
-  limit=$(($(df --output=avail -k "${DIR}" | tail -n 1) * 2 / 5))
+  measure
+  if ((limit <= 0)); then
+    log "the disk with the backups is almost full"
+    return 1
+  fi
   # Reads everything once while the app runs, so that the pause does not wait for the disk.
   archive "${uid}" "${name}" 600 unlimited 2>/dev/null | cat >/dev/null || true
   for _ in 1 2 3; do
+    # The launcher changes this time whenever it starts a version, also one that has ended again before the copy is done.
+    started="$(stat -c %y "${ROOT}/$1")"
     mapfile -t cgroups < <(cgroups_of "${uid}")
     if ((${#cgroups[@]} == 0)); then
-      archive "${uid}" "${name}" 3600 "${limit}" >"${NEW}" || return 1
+      archive "${uid}" "${name}" "$((end > SECONDS ? end - SECONDS : 1))" "${limit}" >"${NEW}" || { log "${name} could not be copied with $((limit / 1024)) MiB of space"; return 1; }
     else
       start="${EPOCHREALTIME/[^0-9]/}"
       freeze "${cgroups[@]}" || return 1
@@ -89,11 +111,9 @@ backup() {
         return 1
       fi
     fi
-    # A version that started meanwhile was not paused.
-    mapfile -t again < <(cgroups_of "${uid}")
     thaw
     if ((${#cgroups[@]} > 0)); then pause=$(((${EPOCHREALTIME/[^0-9]/} - start) / 1000)); fi
-    if [[ "${cgroups[*]}" == "${again[*]}" ]]; then
+    if [[ "$(stat -c %y "${ROOT}/$1")" == "${started}" ]]; then
       file="${DIR}/${name}-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
       nice gzip -f "${NEW}" && sync "${NEW}.gz" && mkdir -p "${DIR}/$1" && mv "${NEW}.gz" "${file}" || return 1
       log "wrote ${file}; the app was paused for ${pause} ms"
@@ -104,18 +124,24 @@ backup() {
   return 1
 }
 
-# Removes old archives, but never the newest of a volume: the data itself may be gone.
+# Removes the archives of one volume that are old or that, together with the newer ones, take more than its share. The newest one always stays: the data itself may be gone. Arguments: app, number.
 prune() {
-  local newest="" file
+  local file size sum=0 newest=1
+  measure
   while read -r file; do
-    if [[ "${file%-*}" == "${newest%-*}" && -n "$(find "${file}" -mtime "+${DAYS}")" ]]; then rm -f "${file}"; fi
-    newest="${file}"
-  done < <(find "${DIR}" -mindepth 2 -maxdepth 2 -name '*-*.tar.gz' | sort -r)
+    size="$(du -k "${file}" | cut -f 1)"
+    if ((newest == 0)) && { ((sum + size > share)) || [[ -n "$(find "${file}" -mtime "+${DAYS}")" ]]; }; then
+      rm -f "${file}"
+    else
+      sum=$((sum + size))
+    fi
+    newest=0
+  done < <(find "${DIR}/$1" -maxdepth 1 -name "$2-*.tar.gz" | sort -r)
 }
 
 if [[ "${1:-}" == "--thaw" ]]; then
-  for cgroup in "/sys/fs/cgroup${group}"/app-*; do
-    if [[ -n "${group}" && "$(cat "${cgroup}/cgroup.freeze" 2>/dev/null)" == 1 ]]; then frozen+=("${cgroup}"); fi
+  for cgroup in $(app_cgroups); do
+    if [[ "$(cat "${cgroup}/cgroup.freeze" 2>/dev/null)" == 1 ]]; then frozen+=("${cgroup}"); fi
   done
   thaw
   exit 0
@@ -124,20 +150,29 @@ fi
 trap 'thaw; rm -f "${NEW}" "${NEW}.gz"' EXIT
 trap 'exit 1' INT TERM
 failed=0
+results=""
 for path in "${ROOT}"/*/*; do
   number="${path##*/}"
   app="${path%/*}"
-  if [[ ! "${number}" =~ ^[1-9][0-9]{0,8}$ || ! -d "${path}" || -L "${path}" ]]; then continue; fi
-  if ! backup "${app##*/}" "${number}"; then
-    failed=$((failed + 1))
+  app="${app##*/}"
+  if [[ ! "${number}" =~ ^[1-9][0-9]{0,8}$ || ! "${app}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || ! -d "${path}" || -L "${path}" ]]; then continue; fi
+  result=0
+  if ! backup "${app}" "${number}"; then
+    result=1
+    failed=1
     log "no backup of ${path}"
   fi
+  results+="forge_data_backup_failed{app=\"${app}\",volume=\"${number}\"} ${result}"$'\n'
   thaw
   cd /
   rm -f "${NEW}" "${NEW}.gz"
+  if [[ -d "${DIR}/${app}" ]]; then prune "${app}" "${number}"; fi
 done
-prune
+# Also those of volumes that are gone.
+while read -r app number; do
+  prune "${app}" "${number}"
+done < <(find "${DIR}" -mindepth 2 -maxdepth 2 -name '*-*.tar.gz' -printf '%P\n' | sed 's,/, ,; s,-[^-]*$,,' | sort -u)
 umask 022
-printf 'forge_data_backup_timestamp_seconds %s\nforge_data_backup_failed %s\n' "$(date +%s)" "${failed}" >"${METRICS}.new"
+printf 'forge_data_backup_timestamp_seconds %s\n%s' "$(date +%s)" "${results}" >"${METRICS}.new"
 mv "${METRICS}.new" "${METRICS}"
 ((failed == 0))

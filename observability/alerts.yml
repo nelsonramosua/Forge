@@ -78,5 +78,5 @@ groups:
         labels:
           severity: ticket
         annotations:
-          summary: Persistent data on {{ $labels.instance }} has no recent backup.
-          description: The daily job forge-data-backup.service failed for at least one app or has not finished for more than 36 hours. Its journal says why.
+          summary: "The persistent data {{ with $labels.app }}of {{ . }} {{ end }}on {{ $labels.instance }} has no recent backup."
+          description: The daily job forge-data-backup.service failed for this app or has not finished for more than 36 hours. Its journal says why.

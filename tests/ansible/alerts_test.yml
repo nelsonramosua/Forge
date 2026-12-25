@@ -34,7 +34,7 @@ tests:
       - { series: forge_deployment_failures_total, values: 7x75 8x15 }
       # The last backup is 40 hours older than the start.
       - { series: forge_last_backup_timestamp_seconds, values: -144000x90 }
-      - { series: forge_data_backup_failed, values: 1x90 }
+      - { series: 'forge_data_backup_failed{app="shop",volume="7"}', values: 1x90 }
       - { series: forge_agent_disk_free_ratio, values: 0.1x90 }
     promql_expr_test:
       - expr: count by (alertname) (ALERTS{alertstate="firing"})

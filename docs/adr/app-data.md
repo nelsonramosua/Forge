@@ -29,7 +29,7 @@ Every deployment has its own UID, but an old and a new version have to use the s
 - Numbers are random. After a restore, a counter would hand out numbers that workers already have, possibly to another repository.
 
 ### Backup
-A daily job on the worker archives every volume. It freezes the cgroups of the app while it copies, so the files are from one moment, as after a power cut **[M]**. Copying a running database without that gives a damaged copy, and asking each app to help would leave out most of them. `tar` runs with the UID of the volume and without privileges, because the files are hostile. A pause has a limit of 5 seconds, and a killed job ends its pauses **[M]**.
+A daily job on the worker archives every volume. It freezes the cgroups of the app while it copies, so the files are from one moment, as after a power cut **[M]**. Copying a running database without that gives a damaged copy, and asking each app to help would leave out most of them. `tar` runs with the UID of the volume and without privileges, because the files are hostile. A pause has a limit of 5 seconds, also when `tar` hangs, and a killed job ends its pauses **[M]**. The launcher changes the time of the parent directory, which belongs to root, whenever it starts a version with the volume. The job compares it and repeats a copy during which a version started, however briefly **[M]**.
 
 ## Alternatives
 - **Idmapped mounts**, which keep a UID per deployment: need a user namespace per app and several more privileged system calls, and do not work on every filesystem. Two versions of one app are not worth separating from each other when they share their data.

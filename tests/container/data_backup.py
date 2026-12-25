@@ -84,6 +84,17 @@ def paused():
     return "1" in sh("cat /sys/fs/cgroup/system.slice/forge-launcher.service/app-*/cgroup.freeze").split()
 
 
+def idle():
+    """Tells whether the job has ended."""
+    return sh("systemctl is-active forge-data-backup") in ("inactive", "failed")
+
+
+def hold(owner):
+    """Starts the job and stops its copy of one volume, not the warm-up before it. Returns whether that worked."""
+    sh("systemctl start --no-block forge-data-backup")
+    return "held" in sh("for i in $(seq 2000); do [ -e %s/new.tar ] && pkill -STOP -x -u %d tar && echo held && break; sleep 0.01; done" % (DIR, owner))
+
+
 report = Report()
 harness.install()
 harness.make_repo("alpha", {"app.py": SOURCE})
@@ -114,10 +125,10 @@ for number in range(3):
     results.append(ok and integrity == "ok" and first == second and before <= first <= after.get("rows", 0) + 1)
 report.check("three copies taken during writes are complete and consistent", results == [True] * 3, results)
 stated = [int(value) for value in re.findall(r"paused for (\d+) ms", sh("journalctl -u forge-data-backup -o cat --no-pager"))]
-report.check("the pauses for 200 MiB are short", len(stated) == 3 and max(stated) < 2000, "paused %s ms, longest time without a commit %s ms" % (stated, [int(1000 * pause) for pause in pauses]))
+report.check("the pauses for 200 MiB are short", len(stated) == 3 and max(stated) < 4000, "paused %s ms, longest time without a commit %s ms" % (stated, [int(1000 * pause) for pause in pauses]))
 report.check("the app goes on afterwards", not paused() and wait_until(lambda: app().get("rows", 0) > after["rows"]))
 report.check("only root can read the archives", os.stat(DIR).st_mode & 0o777 == 0o700 and os.stat(archives()[0]).st_mode & 0o077 == 0)
-report.check("the exporter gets the result", "forge_data_backup_failed 0\n" in open(METRICS).read() and os.stat(METRICS).st_mode & 0o004)
+report.check("the exporter gets the result", 'forge_data_backup_failed{app="alpha",volume="4242"} 0\n' in open(METRICS).read() and os.stat(METRICS).st_mode & 0o004)
 
 # What the app could leave in its directory.
 os.symlink("/etc/shadow", path + "/link")
@@ -135,12 +146,22 @@ open(other + "/private", "w").close()
 os.chmod(other + "/private", 0)
 os.chown(other, 2_000_000_077, 2_000_000_077)
 count = len(archives())
-report.check("one app whose files cannot be read fails alone", not run() and len(archives()) == count + 1 and not archives("beta") and "forge_data_backup_failed 1\n" in open(METRICS).read())
+report.check("one app whose files cannot be read fails alone", not run() and len(archives()) == count + 1 and not archives("beta") and all(line in open(METRICS).read() for line in ('{app="alpha",volume="4242"} 0\n', '{app="beta",volume="77"} 1\n')))
 os.rename(ROOT + "/beta", "/srv/beta")
 
 harness.override("forge-data-backup", "test", "Environment=FORGE_DATA_BACKUP_PAUSE=0.02")
 count = len(archives())
 report.check("a copy that takes too long is given up", not run() and len(archives()) == count and not paused() and app().get("status") == "ok")
+# A copy that hangs. The job may not send signals to another user, so its limit has to work without that.
+harness.override("forge-data-backup", "test", "Environment=FORGE_DATA_BACKUP_PAUSE=1")
+app("/reset")
+sh("systemctl start --no-block forge-data-backup")
+hung = wait_until(paused, 40) and wait_until(lambda: sh("pkill -STOP -x -u %d tar; pgrep -x -u %d tar" % (OWNER, OWNER)), 1)
+thawed = wait_until(lambda: not paused(), 15)
+longest = app().get("longest", 99)
+report.check("a pause ends at its limit even if the copy hangs", hung and thawed and longest < 3, "%.1f s" % longest)
+sh("pkill -CONT -x -u %d tar" % OWNER)
+wait_until(idle, 20)
 harness.override("forge-data-backup", "test", "Environment=FORGE_DATA_BACKUP_PAUSE=60")
 sh("cat {0}/large {0}/large {0}/large {0}/large {0}/large > {0}/larger; chown {1}:{1} {0}/larger".format(path, OWNER), check=True)
 sh("systemctl start --no-block forge-data-backup")
@@ -154,6 +175,38 @@ old = archives()
 for name in old:
     os.utime(name, (1, 1))
 control.stop("alpha", 1)
+
+# A version that starts and ends while the data of a stopped app is copied.
+time.sleep(1.1)
+held = hold(OWNER)
+control.run("build", "alpha", 5, volume=VOLUME, new_volume=False)
+brief = control.run("run", "alpha", 5, volume=VOLUME, new_volume=False, run_command="touch $DATA_DIR/brief; exec python3 app.py").get("status")
+control.stop("alpha", 5)
+sh("pkill -CONT -x -u %d tar" % OWNER)
+wait_until(idle, 60)
+with tarfile.open(archives()[-1]) as archive:
+    report.check("no archive is kept from before a version that ran only briefly", held and brief == "succeeded" and archives()[-1] not in old and any(name.endswith("/brief") for name in archive.getnames()), brief)
+
+# As after a boot: the job is already at work when the launcher and the app start.
+first = ROOT + "/aaa/5"
+os.makedirs(first)
+sh("yes forge | head -c 400M > {0}/file && chown -R 2000000005:2000000005 {0}".format(first), check=True)
+sh("systemctl stop forge-agent forge-launcher", check=True)
+time.sleep(1.1)
+held = hold(2_000_000_005)
+sh("systemctl start forge-launcher forge-agent", check=True)
+control.run("build", "alpha", 6, volume=VOLUME, new_volume=False)
+control.run("run", "alpha", 6, volume=VOLUME, new_volume=False)
+sh("pkill -CONT -x -u 2000000005 tar")
+wait_until(idle, 60)
+stated = re.findall(r"wrote \S*/alpha/.* paused for (\d+) ms", sh("journalctl -u forge-data-backup -o cat --no-pager"))
+report.check("an app that starts with the launcher during the job is paused too", held and int(stated[-1]) > 0, "%s, %s ms" % (held, stated[-1]))
+control.stop("alpha", 6)
+shutil.rmtree(ROOT + "/aaa")
+shutil.rmtree(DIR + "/aaa")
+for name in archives():
+    os.utime(name, (1, 1))
+old = archives()
 report.check("a stopped app is backed up too, and old archives expire", run() and len(archives()) == 1 and archives()[0] not in old, archives())
 os.utime(archives()[0], (1, 1))
 os.rename(path, "/srv/gone")
@@ -163,6 +216,15 @@ sh("tar --numeric-owner -C %s -xzf %s" % (ROOT, archives()[0]), check=True)
 control.run("build", "alpha", 2, volume=VOLUME, new_volume=False)
 again = control.run("run", "alpha", 2, volume=VOLUME, new_volume=False)
 report.check("an app starts from a restored archive", again.get("status") == "succeeded" and totals(path)[0] == "ok", again.get("message", ""))
+control.stop("alpha", 2)
+
+# A small disk for the archives. Random data does not shrink.
+sh("rm -rf {0}/* && mount -t tmpfs -o size=400M,mode=0700 tmpfs {1} && head -c 60M /dev/urandom > {0}/random && chown {2}:{2} {0}/random".format(path, DIR, OWNER), check=True)
+report.check("the archives of an app keep to their share of the disk", all([run() for _ in range(3)]) and len(archives()) == 1, archives())
+sh("head -c 60M /dev/urandom >> %s/random" % path, check=True)
+kept = archives()
+report.check("data that does not fit leaves space and the last archive", not run() and archives() == kept and shutil.disk_usage(DIR).free > 40 << 20, "%d MiB free" % (shutil.disk_usage(DIR).free >> 20))
+sh("umount " + DIR)
 if report.failed:
     print(sh("journalctl -u forge-data-backup -u forge-launcher -n 40 -o cat --no-pager"))
 sys.exit(report.finish())

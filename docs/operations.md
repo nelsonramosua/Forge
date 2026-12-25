@@ -69,15 +69,16 @@ Do not run other tools as root inside these directories, not even `cp` or `sqlit
 
 **Backups:** `forge-data-backup.timer` archives every app on the worker each day in `/var/backups/forge-data/APP/NUMBER-DATE.tar.gz`. To do it now, run `sudo systemctl start forge-data-backup`.
 
-- A running app is paused while its files are copied: 0.2 to 1.5 seconds for 200 MiB in `tests/container/data_backup.py`, depending on how busy the disk was. The copy looks like the disk after a power cut, which SQLite and other databases recover from by themselves.
+- A running app is paused while its files are copied: 0.2 to 2 seconds for 200 MiB in `tests/container/data_backup.py`, depending on how busy the disk was. The copy looks like the disk after a power cut, which SQLite and other databases recover from by themselves.
 - An app that would need a pause of more than 5 seconds gets no backup, and the alert `ForgeDataBackupFailing` fires. Stop such an app before you run the job, or allow longer pauses with `FORGE_DATA_BACKUP_PAUSE` in `systemctl edit forge-data-backup.service`. Pauses of more than about 10 seconds can fail its health checks.
-- Archives are kept for 7 days (`FORGE_DATA_BACKUP_DAYS`), and the newest one of each directory always.
-- **They are on the worker itself**, so they do not help when the machine is lost. Send them elsewhere with an `ExecStartPost=` as for the database.
+- Archives are kept for 7 days (`FORGE_DATA_BACKUP_DAYS`), and the newest one of each directory always. There are fewer of an app whose archives would take more than a quarter of the space, and a tenth of the disk always stays free.
+- A copy during which a version started is thrown away and made again. After three attempts the app gets no backup that day.
+- **They are on the worker itself**, so they do not help when the machine is lost. Send them elsewhere as for the database, but with `ExecStopPost=`. It also runs when one app could not be archived; `ExecStartPost=` would then skip all of them.
 
 **Restore:** stop the app, then replace the whole directory and retry the app:
 
 ```sh
-sudo mv /var/lib/forge-data/APP/NUMBER /var/lib/forge-data/APP/NUMBER.replaced
+sudo mv -T /var/lib/forge-data/APP/NUMBER /var/lib/forge-data/APP/NUMBER.replaced
 sudo tar --numeric-owner -C /var/lib/forge-data -xzf /var/backups/forge-data/APP/NUMBER-DATE.tar.gz
 ```
 
@@ -87,8 +88,8 @@ sudo tar --numeric-owner -C /var/lib/forge-data -xzf /var/backups/forge-data/APP
 sudo install -d -m 0700 /root/restore
 sudo tar --numeric-owner -C /root/restore -xzf NUMBER-DATE.tar.gz
 sudo chown -hR OWNER:OWNER /root/restore/APP/OLD_NUMBER
-sudo mv /var/lib/forge-data/APP/NEW_NUMBER /var/lib/forge-data/APP/NEW_NUMBER.replaced
-sudo mv /root/restore/APP/OLD_NUMBER /var/lib/forge-data/APP/NEW_NUMBER
+sudo mv -T /var/lib/forge-data/APP/NEW_NUMBER /var/lib/forge-data/APP/NEW_NUMBER.replaced
+sudo mv -T /root/restore/APP/OLD_NUMBER /var/lib/forge-data/APP/NEW_NUMBER
 ```
 
 **Free the space:** Forge leaves the files of forgotten data and released apps where they are. Compare the number with `forge data APP` before you delete a directory.

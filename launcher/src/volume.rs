@@ -2,10 +2,11 @@
 
 use crate::protocol::{Target, Volume};
 use crate::tree::check_root;
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File, FileTimes};
 use std::io::ErrorKind;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// Root of all volumes. An app sees its own volume at this path.
 pub struct Volumes {
@@ -42,7 +43,16 @@ impl Volumes {
         if owner != volume.uid() {
             return Err(format!("the data in {} belongs to UID {owner} instead of {}", path.display(), volume.uid()));
         }
+        self.mark_start(target)?;
         Ok(path)
+    }
+
+    /// Changes the time of the directory that holds the volume, which the app cannot reach. The backup job compares it, so that it never keeps a copy during which a version started, however short it ran.
+    pub fn mark_start(&self, target: &Target) -> Result<(), String> {
+        let parent = self.root.join(&target.app);
+        File::open(&parent)
+            .and_then(|directory| directory.set_times(FileTimes::new().set_modified(SystemTime::now())))
+            .map_err(|e| format!("cannot mark {}: {e}", parent.display()))
     }
 }
 
