@@ -90,7 +90,12 @@ func (s *Server) Run(ctx context.Context) error {
 	loop := make(chan struct{})
 	go func() {
 		defer close(loop)
+		var wait sync.WaitGroup
+		if s.cfg.CommitStatus {
+			wait.Go(func() { s.commitStatusLoop(ctx) })
+		}
 		s.schedulerLoop(ctx)
+		wait.Wait()
 	}()
 	served := make(chan error, 1)
 	go func() { served <- httpServer.ListenAndServe() }()

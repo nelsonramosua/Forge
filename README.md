@@ -454,6 +454,7 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_APP_PORT_END` | — | `39999` | End of app port range |
 | `FORGE_ALLOW_LOCAL_REPOS` | — | `false` | Test-only local repository clone support |
 | `FORGE_MAX_SCHEDULE_BATCH` | — | `20` | Max pending deployments considered per scheduler tick |
+| `FORGE_COMMIT_STATUS` | — | `false` | Show the state of deployments on their commits on GitHub; see [Private Repositories](#private-repositories) |
 | `FORGE_MAX_TASKS_PER_AGENT` | — | `1` | Max active tasks assigned to one agent |
 | `FORGE_CONTROL_PLANE_URL` | — | `http://127.0.0.1:8080` | Agent: control plane URL |
 | `FORGE_AGENT_ID` | — | hostname | Agent: worker ID, as enrolled |
@@ -533,6 +534,8 @@ curl -X PUT "https://$FORGE_BASE_DOMAIN/api/v1/repos/OWNER/credential" \
 ```
 
 Credential lookup is `owner/repo` first, then `owner`, then unauthenticated clone. Existing repo-level credentials continue to work and override owner-level credentials.
+
+With `FORGE_COMMIT_STATUS=true` (`forge_commit_status` in Ansible), GitHub shows on each commit whether its deployment is in progress, runs or failed. This uses the same credential, which then needs write access to "Commit statuses" beside read access to "Contents". Repositories without a credential, also public ones, get no status. The reason of a failure is not sent, because it can quote the output of the app. An error at GitHub never affects a deployment.
 
 The clean `https://github.com/OWNER/REPO.git` URL remains in deployments and task payloads. Agents request the credential only when they need to clone/fetch the assigned task, and the token is passed to `git` through `GIT_ASKPASS`, not through command arguments.
 
