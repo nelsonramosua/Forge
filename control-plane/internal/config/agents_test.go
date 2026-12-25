@@ -54,7 +54,7 @@ func TestParseAgentsRejectsUnsafeEntries(t *testing.T) {
 		"shared token":       strings.TrimSuffix(validAgents, "]") + "," + strings.Replace(second, "10.0.0.5", "10.0.0.6", 1),
 		"shared address":     strings.TrimSuffix(validAgents, "]") + "," + strings.Replace(second, HashAgentToken("agent-token"), HashAgentToken("b"), 1),
 	}
-	for _, address := range []string{"", "worker.internal", "{env.CF_API_TOKEN}", "10.0.0.5:80", "127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0", "::", "169.254.169.254", "fe80::1", "fd00::1%eth0", "224.0.0.1", "255.255.255.255"} {
+	for _, address := range []string{"", "worker.internal", "{env.CF_API_TOKEN}", "10.0.0.5:80", "127.0.0.1", "::1", "::ffff:127.0.0.1", "0.0.0.0", "::", "169.254.169.254", "fe80::1", "fd00::1%eth0", "fd00::5", "224.0.0.1", "255.255.255.255"} {
 		tests["address "+address] = replace("10.0.0.5", address)
 	}
 	for name, content := range tests {
