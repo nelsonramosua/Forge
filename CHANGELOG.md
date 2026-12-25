@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+Every app and build now has a network of its own. To upgrade from v2.0.0, follow "Upgrade" in `docs/operations.md`; the playbook prepares the workers.
+
+### Breaking changes
+
+- An app has to listen on `0.0.0.0:$PORT`. One that listens only on `127.0.0.1` fails its health check.
+- An app cannot reach other apps on its worker, or the worker itself. It can still use the internet and the private network.
+- Apps have no IPv6, and worker addresses in `FORGE_AGENTS_FILE` must be IPv4.
+- Workers need `nftables` and `net.ipv4.ip_forward=1`.
+
+### Fixed
+
+- Deeply nested JSON could crash the agent. It also refuses zero characters and numbers that are not JSON.
+
+### Tests
+
+- Unit tests and fuzzing for the parsers of the agent, and container suites for two workers, app networks and the upgrade from v2.0.0.
+
 ## v2.0.0
 
 Builds and apps now run in isolation, and v1.0.0 has security problems that this release fixes. **Replace v1.0.0 with a new installation: there is no upgrade path.**

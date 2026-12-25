@@ -4,6 +4,10 @@ Forge is a self-hosted deployment platform. You push a commit to GitHub, and For
 
 Think of it as a stripped-down Render or Fly.io that you own entirely: one server runs the control plane, one or more servers run your apps, and a reverse proxy routes traffic automatically with TLS.
 
+![A push deploys an app. A hostile app on the same machine cannot read its secret or files, call it, or take its memory.](docs/demo.gif)
+
+A real run, recorded with `scripts/record-demo.sh`. A local repository stands in for GitHub, and the script sends the webhook.
+
 ---
 
 ## How it works in plain terms
