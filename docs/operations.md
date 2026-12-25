@@ -118,7 +118,7 @@ ansible-playbook -i infra/ansible/inventory.ini infra/ansible/playbook.yml --lim
 ansible-playbook -i infra/ansible/inventory.ini infra/ansible/playbook.yml --limit forge-worker-1
 ```
 
-Upgrading the control plane does not touch running apps. Upgrading a worker restarts its launcher, which stops its apps; the control plane builds and starts them again. This took 75 seconds for one small app in `tests/container/upgrade.py`, which upgrades from v2.0.0. With several workers, upgrade one at a time. There is no upgrade path from v1.0.0.
+Upgrading the control plane does not touch running apps. Upgrading a worker restarts its launcher, which stops its apps; the control plane builds and starts them again. This took 66 seconds for one small app in `tests/container/upgrade.py`, which upgrades from v3.0.0. With several workers, upgrade one at a time. From v2.0.0, upgrade to v3.0.0 first. There is no upgrade path from v1.0.0.
 
 Use `data: true` only after all workers are upgraded. A worker of an earlier release ignores it and starts the app without its data directory. If that happened, the app does not start after the upgrade, because its data is missing; stop it, run `forge data forget APP` and deploy again.
 
