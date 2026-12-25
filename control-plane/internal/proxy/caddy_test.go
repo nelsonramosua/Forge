@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -83,4 +84,22 @@ func TestSyncWithRealCaddy(t *testing.T) {
 	routes = nil
 	sync()
 	expect("after the app stopped", "fallback")
+}
+
+func TestRoutesGoToTheServerForHTTPS(t *testing.T) {
+	for _, test := range []struct{ name, config, want string }{
+		{"the usual order", `{"apps":{"http":{"servers":{"srv0":{"listen":[":443"]},"srv1":{"listen":[":80"]}}}}}`, ":443"},
+		{"another site comes first", `{"apps":{"http":{"servers":{"srv0":{"listen":[":3000"]},"srv1":{"listen":[":443"]},"srv2":{"listen":[":80"]}}}}}`, ":443"},
+		{"other ports", `{"apps":{"http":{"https_port":8443,"servers":{"srv0":{"listen":[":8080"]},"srv1":{"listen":["127.0.0.1:8443"]}}}}}`, "127.0.0.1:8443"},
+		{"no HTTPS", `{"apps":{"http":{"servers":{"srv0":{"listen":[":8080"]}}}}}`, ":8080"},
+		{"nothing yet", `{}`, ":80"},
+	} {
+		var cfg map[string]interface{}
+		if err := json.Unmarshal([]byte(test.config), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if got := appServer(cfg)["listen"].([]interface{})[0]; got != test.want {
+			t.Errorf("%s: the routes go to %s, want %s", test.name, got, test.want)
+		}
+	}
 }

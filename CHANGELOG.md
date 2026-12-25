@@ -14,6 +14,7 @@
 ### Fixed
 
 - If something on a worker reloaded the firewall, apps could reach each other and visitors could not reach them until the launcher restarted. The rules now come back within seconds, also if only some of them were removed.
+- The routes of apps went to the wrong server in Caddy if the Caddyfile had another site on a port such as 3000.
 
 ## v3.0.0
 
