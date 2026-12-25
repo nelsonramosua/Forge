@@ -84,7 +84,7 @@ Do not run other tools as root inside these directories, not even `cp` or `sqlit
 
 - A running app is paused while its files are copied: 0.2 to 2 seconds for 200 MiB in `tests/container/data_backup.py`, depending on how busy the disk was. The copy looks like the disk after a power cut, which SQLite and other databases recover from by themselves.
 - An app that would need a pause of more than 5 seconds gets no backup, and the alert `ForgeDataBackupFailing` fires. Stop such an app before you run the job, or allow longer pauses with `FORGE_DATA_BACKUP_PAUSE` in `systemctl edit forge-data-backup.service`. Pauses of more than about 10 seconds can fail its health checks.
-- Archives are kept for 7 days (`FORGE_DATA_BACKUP_DAYS`), and the newest one of each directory always. There are fewer of an app whose archives would take more than a quarter of the space, and a tenth of the disk always stays free.
+- Archives are kept for 7 days (`FORGE_DATA_BACKUP_DAYS`), and the newest one of each directory always. There are fewer of an app whose archives would take more than a quarter of the disk, and a tenth of the disk always stays free.
 - A copy during which a version started is thrown away and made again. After three attempts the app gets no backup that day.
 - **They are on the worker itself**, so they do not help when the machine is lost. Send them elsewhere as for the database, but with `ExecStopPost=`. It also runs when one app could not be archived; `ExecStartPost=` would then skip all of them.
 

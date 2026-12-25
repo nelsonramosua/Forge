@@ -64,12 +64,12 @@ freeze() {
   done
 }
 
-# Sets limit and share, in KiB. A tenth of the disk stays free. All archives of one volume may take a quarter of the rest, and a new one exists twice for a moment.
+# Sets limit and share, in KiB. A tenth of the disk stays free. All archives of one volume may take a quarter of the rest, also when the disk is full, so that one app cannot push out the archives of others. A new one exists twice for a moment.
 measure() {
   local size free
   read -r size free < <(df --output=size,avail -k "${DIR}" | tail -n 1)
   free=$((free - size / 10))
-  share=$(((free + $(du -sk "${DIR}" | cut -f 1)) / 4))
+  share=$(((size - size / 10) / 4))
   limit=$((free * 2 / 5 < share ? free * 2 / 5 : share))
 }
 

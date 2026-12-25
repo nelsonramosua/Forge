@@ -221,6 +221,13 @@ control.stop("alpha", 2)
 # A small disk for the archives. Random data does not shrink.
 sh("rm -rf {0}/* && mount -t tmpfs -o size=400M,mode=0700 tmpfs {1} && head -c 60M /dev/urandom > {0}/random && chown {2}:{2} {0}/random".format(path, DIR, OWNER), check=True)
 report.check("the archives of an app keep to their share of the disk", all([run() for _ in range(3)]) and len(archives()) == 1, archives())
+os.makedirs(DIR + "/other")
+for day in range(1, 5):
+    open("%s/other/9-2026010%dT000000Z.tar.gz" % (DIR, day), "w").write("x" * 1000)
+sh("head -c 290M /dev/zero > %s/filler" % DIR, check=True)
+run()
+report.check("a full disk does not cost other apps their archives", len(archives("other")) == 4, archives("other"))
+os.remove(DIR + "/filler")
 sh("head -c 60M /dev/urandom >> %s/random" % path, check=True)
 kept = archives()
 report.check("data that does not fit leaves space and the last archive", not run() and archives() == kept and shutil.disk_usage(DIR).free > 40 << 20, "%d MiB free" % (shutil.disk_usage(DIR).free >> 20))
