@@ -37,6 +37,8 @@ const usage = `Usage: forge COMMAND [ARGUMENTS]
   retry APP|ID                  try a failed or stopped deployment again
   rollback ID                   deploy the commit of an earlier deployment and wait
       --detach                  do not wait
+  data APP                      show where the persistent data of an app is
+  data forget APP               let the next version start with empty data on any worker
   secrets APP                   list the names of the secrets
   secrets set APP KEY           store a secret, read from standard input
       --repo OWNER/REPO         needed before the first deployment
@@ -92,7 +94,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, in io.R
 	commands := map[string]func(*command, context.Context, []string) error{
 		"apps": (*command).apps, "deployments": (*command).deployments, "workers": (*command).workers, "deploy": (*command).deploy,
 		"logs": (*command).logs, "stop": (*command).stop, "retry": (*command).retry, "rollback": (*command).rollback,
-		"secrets": (*command).secrets, "repos": (*command).repos, "webhook-secret": (*command).webhookSecret,
+		"secrets": (*command).secrets, "data": (*command).data, "repos": (*command).repos, "webhook-secret": (*command).webhookSecret,
 	}
 	execute, ok := commands[args[0]]
 	if !ok {
@@ -251,12 +253,21 @@ func (c *command) created(ctx context.Context, created deployment, detach bool) 
 	if detach {
 		return nil
 	}
+	shown := ""
 	return c.follow(ctx, created.ID, func(current deployment) (bool, error) {
 		switch current.Status {
+		case "pending":
+			if current.HealthReason != shown {
+				shown = current.HealthReason
+				c.say("%s", shown)
+			}
 		case "running":
 			c.say("%s is running at %s", current.App, current.Host)
 			return true, nil
 		case "failed", "stopping", "stopped":
+			if current.HealthReason != "" {
+				return true, fmt.Errorf("deployment %d is %s: %s", current.ID, current.Status, current.HealthReason)
+			}
 			return true, fmt.Errorf("deployment %d is %s", current.ID, current.Status)
 		}
 		return false, nil
@@ -414,6 +425,36 @@ func (c *command) secrets(ctx context.Context, args []string) error {
 		return nil
 	}
 	return errUsage
+}
+
+func (c *command) data(ctx context.Context, args []string) error {
+	args, err := parse(noFlags(), args, 1, 2)
+	if err != nil {
+		return err
+	}
+	method, app := "GET", args[0]
+	if len(args) == 2 {
+		if args[0] != "forget" {
+			return errUsage
+		}
+		method, app = "DELETE", args[1]
+	}
+	var data struct {
+		Worker    string `json:"worker"`
+		Directory string `json:"directory"`
+	}
+	if err := c.api.call(ctx, method, "/api/v1/apps/"+url.PathEscape(app)+"/data", nil, &data); err != nil {
+		return err
+	}
+	switch {
+	case data.Worker == "":
+		c.say("no version of %s that uses data has served yet", app)
+	case method == "DELETE":
+		c.say("the next version of %s starts with empty data; the old files are still in /var/lib/forge-data/%s on %s", app, data.Directory, data.Worker)
+	default:
+		c.say("/var/lib/forge-data/%s on %s", data.Directory, data.Worker)
+	}
+	return nil
 }
 
 // repoPath returns the API path of a repository.

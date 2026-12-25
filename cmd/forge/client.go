@@ -37,6 +37,7 @@ type deployment struct {
 	ActiveID     int64     `json:"active_deployment_id"`
 	ActiveStatus string    `json:"active_status"`
 	Health       string    `json:"health_status"`
+	HealthReason string    `json:"health_reason"`
 	Created      time.Time `json:"created_at"`
 }
 

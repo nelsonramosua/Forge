@@ -142,6 +142,20 @@ func TestStopEndsTheNewestAndTheServingVersion(t *testing.T) {
 	}
 }
 
+func TestDataForgetNeedsItsOwnWord(t *testing.T) {
+	answer := always(`{"worker":"worker-1","directory":"shop/42"}`)
+	server := newFake(t, map[string]func() string{"GET /api/v1/apps/shop/data": answer, "DELETE /api/v1/apps/shop/data": answer})
+	if out, err := server.run("", "data", "shop"); err != nil || out != "/var/lib/forge-data/shop/42 on worker-1\n" {
+		t.Fatalf("%q %v", out, err)
+	}
+	if out, err := server.run("", "data", "forget", "shop"); err != nil || !strings.Contains(out, "shop/42 on worker-1") {
+		t.Fatalf("%q %v", out, err)
+	}
+	if _, err := server.run("", "data", "remove", "shop"); !errors.Is(err, errUsage) || len(server.requests) != 2 {
+		t.Fatalf("%v, %v", err, server.requests)
+	}
+}
+
 func TestReposAreListed(t *testing.T) {
 	server := newFake(t, map[string]func() string{"GET /api/v1/repos": always(`{"repos":[{"repo":"me/shop","source":"admin","has_credential":true}]}`)})
 	if out, err := server.run("", "repos"); err != nil || !strings.Contains(out, "me/shop     admin   yes") {
