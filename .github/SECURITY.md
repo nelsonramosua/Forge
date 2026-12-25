@@ -47,4 +47,4 @@ A correctly hardened Forge deployment should have:
 - `FORGE_MASTER_KEY` of at least 32 bytes, generated with `openssl rand -base64 32`.
 - Workers in a private subnet with no public IP.
 - Caddy Admin API (`:2019`) accessible only from localhost.
-- Prometheus and Grafana ports accessible only from a trusted CID.
+- Prometheus and Grafana ports accessible only from a trusted CIDR.

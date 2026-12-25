@@ -27,7 +27,7 @@
 <!-- How did you verify this? -->
 
 - [ ] `make test` passes
-- [ ] `make build` passes (both C and Go)
+- [ ] `make build` passes (Go, C and Rust)
 - [ ] `scripts/e2e-local.sh` passes
 - [ ] `scripts/check-iac.sh` passes (if infra changed)
 - [ ] Tested against a live deployment on AWS / OCI

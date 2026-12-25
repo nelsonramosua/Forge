@@ -6,7 +6,7 @@ Forge separates platform dependencies from application dependencies.
 
 Workers install a small baseline toolchain with Ansible:
 
-- `git`, `make`, and `gcc` for Forge itself. The control plane embeds a pure-Go SQLite driver; `sqlite3` is installed by Ansible only as an operational/debugging CLI.
+- `git`, `make`, `gcc` and a pinned Rust toolchain for Forge itself. The control plane embeds a pure-Go SQLite driver; `sqlite3` is installed by Ansible only as an operational/debugging CLI.
 - `python3`, `python3-venv`, and `python3-pip` for Python demo/runtime support.
 - Go tooling while Forge binaries are built directly on the host.
 
@@ -64,6 +64,6 @@ For real multi-language use, Forge should probably move toward one of these mode
 
 1. Runtime profiles: worker groups labeled `python`, `node`, `go`, `java`, etc., each with its own baseline packages.
 2. Buildpacks: detect app language and build an isolated app directory with a standardized launch command.
-3. Containers: build or pull OCI images and run each app in its own network, process, and filesystem namespace.
+3. Containers: build or pull OCI images, so that each app brings its own system packages.
 
-Containers are the clean long-term answer because app dependencies, system packages, ports, and processes are isolated per deployment. Until then, use per-app environments such as Python virtualenvs, Node `node_modules`, Go module build outputs, or Java build artifacts inside the deployment workdir.
+Containers are the clean long-term answer, because apps still share the system packages and the network of the worker. Until then, use per-app environments such as Python virtualenvs, Node `node_modules`, Go module build outputs, or Java build artifacts inside the deployment workdir.
