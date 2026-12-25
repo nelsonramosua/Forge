@@ -53,7 +53,7 @@ tests/container/run.sh two_workers.py  # two workers: spreading, a cut network, 
 tests/container/run.sh network.py      # what apps and builds can reach, name lookups, ports
 tests/container/run.sh data.py         # persistent data: updates, restarts, builds, missing and forgotten data
 tests/container/run.sh data_backup.py  # backups of data that is being written, hostile files, killed job, restore
-tests/container/run.sh upgrade.py      # upgrade from the published v2.0.0, needs network access
+tests/container/run.sh upgrade.py      # upgrade from the published v3.0.0, needs network access
 tests/container/run.sh trees.py        # hostile and large trees, state that must not pass between apps
 tests/container/run.sh fail_closed.py  # refused requests, and hosts without cgroups, namespaces or a recent kernel
 ```
