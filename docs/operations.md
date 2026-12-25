@@ -69,7 +69,7 @@ Do not run other tools as root inside these directories, not even `cp` or `sqlit
 
 **Backups:** `forge-data-backup.timer` archives every app on the worker each day in `/var/backups/forge-data/APP/NUMBER-DATE.tar.gz`. To do it now, run `sudo systemctl start forge-data-backup`.
 
-- A running app is paused while its files are copied: about 0.3 seconds for 200 MiB in `tests/container/data_backup.py`. The copy looks like the disk after a power cut, which SQLite and other databases recover from by themselves.
+- A running app is paused while its files are copied: 0.2 to 1.5 seconds for 200 MiB in `tests/container/data_backup.py`, depending on how busy the disk was. The copy looks like the disk after a power cut, which SQLite and other databases recover from by themselves.
 - An app that would need a pause of more than 5 seconds gets no backup, and the alert `ForgeDataBackupFailing` fires. Stop such an app before you run the job, or allow longer pauses with `FORGE_DATA_BACKUP_PAUSE` in `systemctl edit forge-data-backup.service`. Pauses of more than about 10 seconds can fail its health checks.
 - Archives are kept for 7 days (`FORGE_DATA_BACKUP_DAYS`), and the newest one of each directory always.
 - **They are on the worker itself**, so they do not help when the machine is lost. Send them elsewhere with an `ExecStartPost=` as for the database.

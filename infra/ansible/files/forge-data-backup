@@ -26,13 +26,13 @@ thaw() {
   frozen=()
 }
 
-# Lists the cgroups that hold a process of this UID.
+# Lists the cgroups that hold a process of this UID. The owner of /proc/PID would not do: it is root for a process that hides from debuggers.
 cgroups_of() {
   local cgroup pid
   [[ -n "${group}" ]] || return 0
   for cgroup in "/sys/fs/cgroup${group}"/app-*; do
     while read -r pid; do
-      if [[ "$(stat -c %u "/proc/${pid}" 2>/dev/null)" == "$1" ]]; then
+      if grep -qs "^Uid:[[:space:]]$1[[:space:]]" "/proc/${pid}/status"; then
         echo "${cgroup}"
         break
       fi

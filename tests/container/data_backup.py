@@ -18,10 +18,11 @@ VOLUME = 4242
 OWNER = 2_000_000_000 + VOLUME
 # Adds a row to two tables in every transaction, so a copy taken in the middle would not add up. It also measures the longest time without a commit, which includes waiting for a busy disk.
 SOURCE = r'''
-import json, os, sqlite3, threading, time
+import ctypes, json, os, sqlite3, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 os.chdir(os.environ["DATA_DIR"])
+ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)  # Not dumpable, as some servers are.
 setup = sqlite3.connect("app.db", isolation_level=None)
 setup.execute("PRAGMA journal_mode=WAL")
 setup.executescript("CREATE TABLE IF NOT EXISTS a(n INTEGER, pad TEXT); CREATE TABLE IF NOT EXISTS b(n INTEGER, pad TEXT);")
