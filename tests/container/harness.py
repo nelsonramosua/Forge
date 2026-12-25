@@ -299,10 +299,16 @@ def serve_metadata():
     threading.Thread(target=ThreadingHTTPServer((METADATA, 80), Handler).serve_forever, daemon=True).start()
 
 
-def install(settings=""):
+def install_release(source=STAGE):
+    """Copies the binaries and units of one release into place, without restarting anything."""
+    sh("install -m 0755 %s/bin/* /usr/local/bin/" % source, check=True)
+    sh("cp %s/units/*.service /etc/systemd/system/" % source, check=True)
+    sh("systemctl daemon-reload", check=True)
+
+
+def install(settings="", source=STAGE):
     """Installs the binaries and the real units, with one drop-in that exposes the local test repositories and optional extra agent settings."""
-    sh("install -m 0755 %s/bin/* /usr/local/bin/" % STAGE, check=True)
-    sh("cp %s/units/*.service /etc/systemd/system/" % STAGE, check=True)
+    install_release(source)
     os.makedirs(REPOS, exist_ok=True)
     os.makedirs("/etc/forge", exist_ok=True)
     with open("/etc/forge/agent.env", "w") as handle:

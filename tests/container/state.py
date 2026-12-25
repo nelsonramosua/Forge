@@ -6,14 +6,8 @@ import sys
 import time
 
 import harness
-from harness import Report, http, main_pid, sh, uid_processes, wait_until
-from real import build, cancel, deployment, finish, install, reaches, release, start
-
-
-def serving(number):
-    """Tells whether a deployment is running and answers."""
-    current = deployment(number)
-    return current.get("status") == "running" and (http(current["target_port"]) or {}).get("status") == "ok"
+from harness import Report, main_pid, sh, uid_processes, wait_until
+from real import build, cancel, deployment, finish, install, reaches, release, serving, start
 
 
 report = Report()

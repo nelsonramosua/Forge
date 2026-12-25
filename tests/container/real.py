@@ -12,7 +12,7 @@ import urllib.error
 import urllib.request
 
 import harness
-from harness import sh, wait_until
+from harness import http, sh, wait_until
 
 CONTROL = "http://127.0.0.1:8080"
 ADMIN, WEBHOOK, AGENT, ROGUE = (secrets.token_hex(32) for _ in range(4))
@@ -116,6 +116,12 @@ def cancel(number):
     return call("/api/v1/deployments/%d" % number, method="DELETE")[0]
 
 
+def serving(number):
+    """Tells whether a deployment is running and answers."""
+    current = deployment(number)
+    return current.get("status") == "running" and (http(current["target_port"]) or {}).get("status") == "ok"
+
+
 def enrol(workers):
     """Writes the file with the workers that the control plane accepts: a dict from name to token and address."""
     with open("/etc/forge/agents.json", "w") as handle:
@@ -132,9 +138,9 @@ def look_idle():
     harness.override("forge-agent", "idle", "BindReadOnlyPaths=/etc/idle-stat:/proc/stat")
 
 
-def install():
+def install(source=harness.STAGE):
     """Installs the units, enrols two workers and makes the control plane's directory."""
-    harness.install()
+    harness.install(source=source)
     os.symlink(harness.REPOS, "/tmp/repos")
     with open("/etc/forge/agent.env", "a") as handle:
         handle.write("FORGE_AGENT_TOKEN=%s\n" % AGENT)
