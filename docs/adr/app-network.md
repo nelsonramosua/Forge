@@ -6,7 +6,7 @@ Evidence labels: **[M]** measured by `tests/container/network.py` or `two_worker
 
 ## Problem
 
-Apps and builds share the network of the worker. An app can call the port of any other app on the worker without going through Caddy, reach services that listen only on the loopback address, connect to abstract Unix sockets, and take a port that another app is about to use **[M]**.
+Apps and builds share the network of the worker. An app can call the port of any other app on the worker without going through Caddy, reach services that listen only on the loopback address and connect to abstract Unix sockets **[M]**. It can also take a port that another app is about to use **[I]**.
 
 ## Decision
 
@@ -31,7 +31,8 @@ One table, `inet forge`, which the launcher replaces when it starts. Only the ma
 | App to another app on the worker, directly or through `worker IP:PORT` | dropped |
 | App to the worker itself | dropped, except DNS on `198.18.0.1` |
 | App to `169.254.0.0/16` | dropped; the unit's `IPAddressDeny` stays as a second barrier |
-| Any new connection to an app that was not translated | dropped |
+| Other machine directly to the address of an app | dropped |
+| Worker to the address of an app | allowed, for the health checks of the agent |
 
 Two apps cannot get the same port: adding a used port to the map is an error, and the start fails.
 
