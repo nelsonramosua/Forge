@@ -32,7 +32,10 @@ report.check("a build has a cgroup", wait_until(lambda: os.path.exists(CGROUP % 
 for name, expected in (("memory.max", str(64 << 20)), ("memory.swap.max", "0"), ("cpu.max", "20000 100000"), ("pids.max", "2048")):
     value = cgroup(2, name)
     report.check("build %s" % name, value == expected, value)
-report.check("a build runs under the UID of the app", len(uid_processes(2)) > 0)
+# The cgroup exists before the new process has finished its isolation and changed its UID.
+seen = time.time()
+found = wait_until(lambda: uid_processes(2), 1)
+report.check("a build runs under the UID of the app", found, "after %.0f ms" % (1000 * (time.time() - seen)))
 result = control.wait(task)
 report.check("it succeeds", result.get("status") == "succeeded", result.get("message", "timeout"))
 lines = control.log(task).splitlines()
