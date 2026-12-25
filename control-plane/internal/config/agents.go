@@ -112,13 +112,16 @@ func parseAgents(data []byte) ([]Agent, error) {
 	return agents, nil
 }
 
-// agentAddress accepts only a literal IP of another machine. The address ends up in Caddy's upstream, where a name could be a placeholder and a loopback address would publish a private service of this host.
+// agentAddress accepts only a literal IPv4 address of another machine, because apps have no IPv6. The address ends up in Caddy's upstream, where a name could be a placeholder and a loopback address would publish a private service of this host.
 func agentAddress(value string) (string, error) {
 	address, err := netip.ParseAddr(value)
 	if err != nil || address.Zone() != "" {
 		return "", fmt.Errorf("address %q must be a literal IP", value)
 	}
 	address = address.Unmap()
+	if !address.Is4() {
+		return "", fmt.Errorf("address %q must be IPv4", value)
+	}
 	if address.IsUnspecified() || address.IsLoopback() || address.IsMulticast() || address.IsLinkLocalUnicast() || address == netip.AddrFrom4([4]byte{255, 255, 255, 255}) {
 		return "", fmt.Errorf("address %q is not the address of a worker", value)
 	}

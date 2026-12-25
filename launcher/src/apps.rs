@@ -3,6 +3,7 @@
 use crate::cgroup::{AppCgroup, Cgroups};
 use crate::jobs::Job;
 use crate::logs::{Ring, READ};
+use crate::network::{AppNetwork, Networks};
 use crate::protocol::{Request, Target, Work};
 use crate::sandbox::{base_env, spawn, Launch};
 use crate::server::respond;
@@ -25,6 +26,7 @@ struct App {
     task_id: i64,
     request_id: String,
     cgroup: AppCgroup,
+    network: AppNetwork,
     pid: Pid,
     pidfd: OwnedFd,
     output: Option<OwnedFd>,
@@ -42,6 +44,7 @@ struct App {
 pub struct Apps {
     trees: Trees,
     cgroups: Cgroups,
+    networks: Networks,
     runtime_dir: PathBuf,
     agent: (Uid, Gid),
     apps: BTreeMap<u32, App>,
@@ -94,6 +97,7 @@ impl App {
             Err(_) => 127,
         };
         self.exit_code = Some(code);
+        self.network.disconnect();
         self.oom_killed = self.cgroup.oom_killed();
         let cause = if self.oom_killed { " after exceeding its memory limit" } else { "" };
         log!("{}/{} exited with status {code}{cause}", self.target.app, self.target.deployment);
@@ -101,10 +105,11 @@ impl App {
 }
 
 impl Apps {
-    pub fn new(trees: Trees, cgroups: Cgroups, runtime_dir: PathBuf, agent: (Uid, Gid)) -> Self {
+    pub fn new(trees: Trees, cgroups: Cgroups, networks: Networks, runtime_dir: PathBuf, agent: (Uid, Gid)) -> Self {
         Self {
             trees,
             cgroups,
+            networks,
             runtime_dir,
             agent,
             apps: BTreeMap::new(),
@@ -120,12 +125,12 @@ impl Apps {
             Request::Logs {} => Ok(self.logs()),
             Request::Build(spec) => {
                 let deadline = Instant::now() + Duration::from_secs(spec.timeout_seconds.into());
-                self.run(spec.work, BTreeMap::new(), Some(deadline))
+                self.run(spec.work, BTreeMap::new(), None, Some(deadline))
             }
             Request::Run(spec) => {
                 let mut env = spec.env;
                 env.insert("PORT".into(), spec.port.to_string());
-                self.run(spec.work, env, None)
+                self.run(spec.work, env, Some(spec.port), None)
             }
             Request::Prepare { target } => match self.idle(&target).and_then(|()| self.stop(&target)) {
                 Ok(()) => {
@@ -169,7 +174,7 @@ impl Apps {
     }
 
     /// Starts an app, or a build command when there is a deadline.
-    fn run(&mut self, work: Work, extra_env: BTreeMap<String, String>, deadline: Option<Instant>) -> Result<Value, String> {
+    fn run(&mut self, work: Work, extra_env: BTreeMap<String, String>, port: Option<u16>, deadline: Option<Instant>) -> Result<Value, String> {
         let target = work.target;
         self.idle(&target)?;
         if let Some(previous) = self.apps.get(&target.deployment) {
@@ -185,7 +190,10 @@ impl Apps {
         let mut env = base_env(home.to_str().ok_or("app root is not valid UTF-8")?);
         env.retain(|(key, _)| !extra_env.contains_key(key));
         env.extend(extra_env);
+        let mut network = self.networks.reserve(port)?;
+        let address = network.address();
         let launch = Launch {
+            address,
             apps_root: self.trees.root().to_path_buf(),
             tmp: deadline.map(|_| tree.join("tmp")),
             tree,
@@ -196,10 +204,14 @@ impl Apps {
         };
         let pids = if deadline.is_some() { BUILD_PIDS } else { APP_PIDS };
         let cgroup = self.cgroups.create(target.deployment, work.memory_bytes, work.cpu, pids)?;
-        let started = cgroup.open().map_err(|e| format!("cannot open cgroup: {e}")).and_then(|dir| spawn(&launch, &dir));
+        let started = cgroup
+            .open()
+            .map_err(|e| format!("cannot open cgroup: {e}"))
+            .and_then(|dir| spawn(&launch, &dir, |pid| network.connect(pid)));
         let child = match started {
             Ok(child) => child,
             Err(error) => {
+                network.disconnect();
                 cgroup.kill()?;
                 return Err(error);
             }
@@ -211,6 +223,7 @@ impl Apps {
             task_id: work.task_id,
             request_id: work.request_id,
             cgroup,
+            network,
             pid: child.pid,
             pidfd: child.pidfd,
             output: Some(child.output),
@@ -223,7 +236,7 @@ impl Apps {
             target,
         };
         self.apps.insert(app.target.deployment, app);
-        Ok(json!({ "pid": pid }))
+        Ok(json!({ "pid": pid, "address": address.to_string() }))
     }
 
     fn status(&mut self, target: &Target) -> Value {

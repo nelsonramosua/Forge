@@ -488,7 +488,9 @@
           - ca-certificates
           - gcc
           - git
+          - iproute2
           - make
+          - nftables
           - python3
           - python3-pip
           - python3-venv
@@ -509,6 +511,40 @@
         system: true
         create_home: true
         home: /var/lib/forge-agent
+
+    # Every app has its own network, so the worker routes its traffic.
+    - name: Allow forwarding for apps
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/60-forge.conf
+        content: "net.ipv4.ip_forward = 1\n"
+        owner: root
+        group: root
+        mode: "0644"
+      register: forge_forwarding
+
+    - name: Apply forwarding
+      ansible.builtin.command: sysctl -p /etc/sysctl.d/60-forge.conf # noqa: no-handler
+      when: forge_forwarding is changed
+      changed_when: true
+
+    - name: Create the directory for name server settings
+      ansible.builtin.file:
+        path: /etc/systemd/resolved.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Answer the name queries of apps
+      ansible.builtin.copy:
+        dest: /etc/systemd/resolved.conf.d/forge.conf
+        content: |
+          [Resolve]
+          DNSStubListenerExtra=198.18.0.1
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart systemd-resolved
 
     - name: Create worker directories
       ansible.builtin.file:
@@ -590,6 +626,11 @@
 
   # Handlers run in this order.
   handlers:
+    - name: Restart systemd-resolved
+      ansible.builtin.systemd:
+        name: systemd-resolved
+        state: restarted
+
     - name: Restart forge-launcher
       ansible.builtin.systemd:
         name: forge-launcher

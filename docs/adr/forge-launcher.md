@@ -42,7 +42,7 @@ Each child gets an explicit allowlist: git (`PATH`, `LANG`, `HOME`, askpass vari
 - Own PID, mount, IPC and UTS namespaces; no capabilities, `no_new_privs`, empty supplementary groups. No user namespace: distinct host UIDs already separate the apps.
 - New `/proc` and message queues, private `/tmp` and `/dev/shm`, own session keyring, read-only system, and only its own directory visible under `apps/` **[M]**.
 - Cgroup per app: `memory.max`, `memory.swap.max=0`, `memory.oom.group=1`, `cpu.max`, `pids.max` (512, builds 2048). Without the swap limit an app would spill into the workers' swapfile. An app over its limit was killed while the other kept running, throttled at `20000 100000` **[M]**.
-- **Network namespace: deferred.** Agent and control plane probe the app on its host port; a private namespace needs forwarding first. Apps therefore share loopback and abstract sockets and can reach each other's ports.
+- **Network:** a namespace of its own, added later. See [app-network.md](app-network.md), which also adds the capability `NET_ADMIN`.
 - **Metadata:** app cgroups live in the launcher unit's delegated subtree, so its `IPAddressDeny` covers them. The endpoint answered outside the unit and not from an app **[M]**.
 
 ### Lifecycle
@@ -72,6 +72,5 @@ Six capabilities. Removing any one broke the step shown **[M]**:
 `scripts/e2e-local.sh` runs agent and launcher inside a disposable privileged container. Running apps without root is no longer supported.
 
 ## Remaining risks
-- Builds and apps share the network of the worker.
 - Git still runs as `forge` with the agent's access, on content from an allowed repository.
 - The launcher is privileged, and a kernel bug reachable from an app would bypass all of this.

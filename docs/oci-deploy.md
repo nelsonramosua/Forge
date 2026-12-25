@@ -183,6 +183,8 @@ ANSIBLE_PRIVATE_KEY_FILE=~/.ssh/forge_oci \
 ansible-playbook -i infra/ansible/inventory.ini infra/ansible/playbook.yml --ask-vault-pass
 ```
 
+Oracle's Ubuntu images come with iptables rules that reject most incoming and all forwarded traffic, in addition to the security lists. Apps need forwarding. This guide has not been tested with app networks on Oracle; if apps cannot be reached or cannot reach the internet, look at `sudo iptables -S` first.
+
 ## 5. Smoke Tests
 
 From your machine:

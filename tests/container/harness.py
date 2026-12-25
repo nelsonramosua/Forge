@@ -15,7 +15,7 @@ METADATA = "169.254.169.254"
 COMMITS = {}
 
 APP_SOURCE = r'''
-import json, os, sys, time, urllib.request
+import json, os, socket, sys, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -51,6 +51,7 @@ class Handler(BaseHTTPRequestHandler):
                 "env": sorted(os.environ),
                 "agent token in environment": "blocked" if "FORGE_AGENT_TOKEN" not in os.environ else "allowed",
                 "read agent environ": attempt(lambda: read("/proc/%s/environ" % query["agent"])),
+                "read agent token file": attempt(lambda: read("/etc/forge/agent.env")),
                 "read other app's secret": attempt(lambda: read("/proc/%s/environ" % pid)),
                 "read other app's file": attempt(lambda: read(tree + "/app.py")),
                 "write other app's tree": attempt(lambda: write(tree + "/pwned")),
@@ -60,6 +61,12 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/hog":
             block = [bytearray(1 << 20) for _ in range(512)]
             body = {"blocks": len(block)}
+        elif url.path == "/connect":
+            body = {"result": attempt(lambda: socket.create_connection((query["host"], int(query["port"])), 2).close())}
+        elif url.path == "/abstract":
+            body = {"result": attempt(lambda: socket.socket(socket.AF_UNIX).connect("\0" + query["name"]))}
+        elif url.path == "/resolve":
+            body = {"address": socket.gethostbyname(query["name"])}
         elif url.path == "/slow":
             time.sleep(3)
         elif url.path == "/burn":
@@ -84,6 +91,9 @@ def sh(command, check=False):
     if check and result.returncode:
         raise RuntimeError("%s: %s" % (command, result.stderr.strip()))
     return result.stdout.strip()
+
+
+ADDRESS = sh("hostname -I").split()[0]
 
 
 class Report:
@@ -229,10 +239,10 @@ class ControlPlane:
         return "\n".join(message for event_task, message in self.events if event_task == task_id)
 
 
-def http(port, path="/health", timeout=8):
+def http(port, path="/health", timeout=8, host=ADDRESS):
     """Fetches a path from an app; returns the decoded JSON or None when it is unreachable."""
     try:
-        with urllib.request.urlopen("http://127.0.0.1:%d%s" % (port, path), timeout=timeout) as response:
+        with urllib.request.urlopen("http://%s:%d%s" % (host, port, path), timeout=timeout) as response:
             return json.loads(response.read())
     except Exception:
         return None
@@ -299,10 +309,16 @@ def serve_metadata():
     threading.Thread(target=ThreadingHTTPServer((METADATA, 80), Handler).serve_forever, daemon=True).start()
 
 
-def install(settings=""):
+def install_release(source=STAGE):
+    """Copies the binaries and units of one release into place, without restarting anything."""
+    sh("install -m 0755 %s/bin/* /usr/local/bin/" % source, check=True)
+    sh("cp %s/units/*.service /etc/systemd/system/" % source, check=True)
+    sh("systemctl daemon-reload", check=True)
+
+
+def install(settings="", source=STAGE):
     """Installs the binaries and the real units, with one drop-in that exposes the local test repositories and optional extra agent settings."""
-    sh("install -m 0755 %s/bin/* /usr/local/bin/" % STAGE, check=True)
-    sh("cp %s/units/*.service /etc/systemd/system/" % STAGE, check=True)
+    install_release(source)
     os.makedirs(REPOS, exist_ok=True)
     os.makedirs("/etc/forge", exist_ok=True)
     with open("/etc/forge/agent.env", "w") as handle:
@@ -310,6 +326,7 @@ def install(settings=""):
             "FORGE_AGENT_TOKEN=FAKE-agent-token\nFORGE_AGENT_ID=test\n"
             "FORGE_AGENT_POLL_SECONDS=1\n" + settings
         )
+    os.chmod("/etc/forge/agent.env", 0o600)  # As Ansible does.
     os.makedirs("/etc/systemd/system/forge-agent.service.d", exist_ok=True)
     with open("/etc/systemd/system/forge-agent.service.d/test.conf", "w") as handle:
         handle.write("[Service]\nBindReadOnlyPaths=%s:/tmp/repos\n" % REPOS)

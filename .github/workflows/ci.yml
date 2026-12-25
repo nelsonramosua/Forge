@@ -90,6 +90,12 @@ jobs:
             agent/src/forge_agent.c \
             agent/src/json_parser.c
 
+      - name: Unit tests of the JSON parser
+        run: make test-agent
+
+      - name: Fuzz the JSON and response parsers
+        run: make fuzz-agent FUZZ_SECONDS=30
+
   # 3. Rust: format, lint, test
   rust:
     name: Rust (fmt - clippy - test)
@@ -303,7 +309,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [e2e, isolation, lifecycle, fail_closed, trees, builds, protocol, state, backup]
+        suite: [e2e, isolation, lifecycle, fail_closed, trees, builds, protocol, state, backup, two_workers, upgrade, network]
     steps:
       - uses: actions/checkout@v6
 

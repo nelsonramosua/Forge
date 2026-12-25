@@ -41,14 +41,16 @@ struct json_value {
     } data;
 };
 
+/* Deeper input is refused, because parsing and freeing use the stack for every level. */
+#define MAX_DEPTH 64
+
 typedef struct parser {
     const char *cur;
-    const char *start;
-    char *error;
+    int depth;
 } parser_t;
 
 static void skip_ws(parser_t *parser) {
-    while (*parser->cur && isspace((unsigned char)*parser->cur)) {
+    while (*parser->cur == ' ' || *parser->cur == '\t' || *parser->cur == '\n' || *parser->cur == '\r') {
         parser->cur++;
     }
 }
@@ -160,7 +162,8 @@ static bool append_escape(parser_t *parser, char **buffer, size_t *len, size_t *
                 }
                 cp = 0x10000 + (((cp - 0xD800) << 10) | (low - 0xDC00));
             }
-            return append_utf8(buffer, len, cap, cp);
+            /* Callers use C strings, so a zero would silently cut the text. */
+            return cp != 0 && append_utf8(buffer, len, cap, cp);
         }
         default:
             return false;
@@ -219,11 +222,46 @@ static json_value_t *parse_string(parser_t *parser) {
     return value;
 }
 
+/* Returns the end of a number as JSON defines it, or NULL. strtod alone also accepts "-nan", "-inf" and hexadecimal. */
+static const char *number_end(const char *cur) {
+    if (*cur == '-') {
+        cur++;
+    }
+    if (!isdigit((unsigned char)*cur) || (cur[0] == '0' && isdigit((unsigned char)cur[1]))) {
+        return NULL;
+    }
+    while (isdigit((unsigned char)*cur)) {
+        cur++;
+    }
+    if (*cur == '.') {
+        cur++;
+        if (!isdigit((unsigned char)*cur)) {
+            return NULL;
+        }
+        while (isdigit((unsigned char)*cur)) {
+            cur++;
+        }
+    }
+    if (*cur == 'e' || *cur == 'E') {
+        cur++;
+        if (*cur == '+' || *cur == '-') {
+            cur++;
+        }
+        if (!isdigit((unsigned char)*cur)) {
+            return NULL;
+        }
+        while (isdigit((unsigned char)*cur)) {
+            cur++;
+        }
+    }
+    return cur;
+}
+
 static json_value_t *parse_number(parser_t *parser) {
     errno = 0;
     char *end = NULL;
     double number = strtod(parser->cur, &end);
-    if (end == parser->cur || errno == ERANGE) {
+    if (end != number_end(parser->cur) || errno == ERANGE) {
         return NULL;
     }
     parser->cur = end;
@@ -373,9 +411,15 @@ static json_value_t *parse_value(parser_t *parser) {
         case '"':
             return parse_string(parser);
         case '{':
-            return parse_object(parser);
-        case '[':
-            return parse_array(parser);
+        case '[': {
+            if (parser->depth == MAX_DEPTH) {
+                return NULL;
+            }
+            parser->depth++;
+            json_value_t *value = *parser->cur == '{' ? parse_object(parser) : parse_array(parser);
+            parser->depth--;
+            return value;
+        }
         case 't':
             return parse_literal(parser, "true", JSON_BOOL, true);
         case 'f':
@@ -391,22 +435,19 @@ static json_value_t *parse_value(parser_t *parser) {
 }
 
 json_value_t *json_parse(const char *input, char **error_message) {
-    parser_t parser = {.cur = input, .start = input, .error = NULL};
+    parser_t parser = {.cur = input, .depth = 0};
     json_value_t *value = parse_value(&parser);
     skip_ws(&parser);
     if (!value || *parser.cur != '\0') {
         json_value_free(value);
         if (error_message) {
-            *error_message = parser.error ? parser.error : strdup("invalid JSON");
-        } else {
-            free(parser.error);
+            *error_message = strdup("invalid JSON");
         }
         return NULL;
     }
     if (error_message) {
         *error_message = NULL;
     }
-    free(parser.error);
     return value;
 }
 
@@ -508,7 +549,8 @@ bool json_value_as_long(const json_value_t *value, long *out) {
         return false;
     }
     if (value->type == JSON_NUMBER) {
-        if (value->data.number < (double)LONG_MIN || value->data.number > (double)LONG_MAX) {
+        /* LONG_MAX is no exact double and rounds up to a value that does not fit. */
+        if (value->data.number < (double)LONG_MIN || value->data.number >= -(double)LONG_MIN) {
             return false;
         }
         *out = (long)value->data.number;

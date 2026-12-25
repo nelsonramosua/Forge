@@ -7,17 +7,17 @@ import json
 import os
 import secrets
 import subprocess
+import time
 import urllib.error
 import urllib.request
 
 import harness
-from harness import sh, wait_until
+from harness import ADDRESS, http, sh, wait_until
 
 CONTROL = "http://127.0.0.1:8080"
 ADMIN, WEBHOOK, AGENT, ROGUE = (secrets.token_hex(32) for _ in range(4))
 # Longer than what Go sends without chunks, with characters that JSON escapes.
 SECRET = "FAKE-" + secrets.token_hex(16) + "<&>\"\\\n" * 1500
-ADDRESS = sh("hostname -I").split()[0]
 MANIFEST = """name: smokeapp
 runtime: python3
 build:
@@ -94,22 +94,58 @@ def push(commit, secret, app="smokeapp"):
     return call("/api/v1/webhook/github", body, {"Content-Type": "application/json", "X-GitHub-Event": "push", "X-Hub-Signature-256": signature})[0]
 
 
-def install():
+def release(app, **changes):
+    """Commits a changed manifest, pushes it and returns the ID of the new deployment."""
+    text = MANIFEST.replace("smokeapp", app)
+    for old, new in changes.values():
+        assert old in text
+        text = text.replace(old, new)
+    code = push(harness.commit(app, {"forge.yaml": text, "version": str(time.time())}), webhook_secret(app), app)
+    assert 200 <= code < 300, code
+    return deployment()["id"]
+
+
+def build(command):
+    """Replaces the build command."""
+    return ("python3 -m venv .venv\n", "python3 -m venv .venv\n    - %s\n" % command)
+
+
+def cancel(number):
+    """Stops a deployment and returns the status code."""
+    return call("/api/v1/deployments/%d" % number, method="DELETE")[0]
+
+
+def serving(number):
+    """Tells whether a deployment is running and answers."""
+    current = deployment(number)
+    return current.get("status") == "running" and (http(current["target_port"]) or {}).get("status") == "ok"
+
+
+def enrol(workers):
+    """Writes the file with the workers that the control plane accepts: a dict from name to token and address."""
+    with open("/etc/forge/agents.json", "w") as handle:
+        json.dump([
+            {"id": name, "token_sha256": hashlib.sha256(token.encode()).hexdigest(), "address": address, "cpu": 64, "memory_bytes": 1 << 40, "admin_app": False}
+            for name, (token, address) in workers.items()
+        ], handle)
+
+
+def look_idle():
+    """Makes the agent see an idle machine. Deployments wait while a worker has no free CPU, so these tests must not depend on what else the host is doing. protocol.py checks the real measurement."""
+    with open("/etc/idle-stat", "w") as handle:
+        handle.write("cpu 0 0 0 1000000 0 0 0 0 0 0\n")
+    harness.override("forge-agent", "idle", "BindReadOnlyPaths=/etc/idle-stat:/proc/stat")
+
+
+def install(source=harness.STAGE):
     """Installs the units, enrols two workers and makes the control plane's directory."""
-    harness.install()
+    harness.install(source=source)
     os.symlink(harness.REPOS, "/tmp/repos")
     with open("/etc/forge/agent.env", "a") as handle:
         handle.write("FORGE_AGENT_TOKEN=%s\n" % AGENT)
     sh("install -d -o forge -g forge -m 0700 /srv/control", check=True)
-    with open("/etc/forge/agents.json", "w") as handle:
-        json.dump([
-            {"id": name, "token_sha256": hashlib.sha256(token.encode()).hexdigest(), "address": address, "cpu": 64, "memory_bytes": 1 << 40, "admin_app": False}
-            for name, token, address in (("test", AGENT, ADDRESS), ("rogue", ROGUE, "192.0.2.1"))
-        ], handle)
-    # Deployments wait while a worker has no free CPU, so these tests must not depend on what else the host is doing. protocol.py checks the real measurement.
-    with open("/etc/idle-stat", "w") as handle:
-        handle.write("cpu 0 0 0 1000000 0 0 0 0 0 0\n")
-    harness.override("forge-agent", "idle", "BindReadOnlyPaths=/etc/idle-stat:/proc/stat")
+    enrol({"test": (AGENT, ADDRESS), "rogue": (ROGUE, "192.0.2.1")})
+    look_idle()
 
 
 def start():

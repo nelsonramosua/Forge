@@ -940,8 +940,8 @@ static bool launcher_simple(const struct agent_config *cfg, const struct task *t
     return true;
 }
 
-/* Asks the launcher to start the task's app or, when timeout_seconds is positive, one build command. Returns the PID or -1. */
-static long launcher_start(const struct agent_config *cfg, const struct task *task, const char *command, long timeout_seconds, char *error, size_t error_len) {
+/* Asks the launcher to start the task's app or, when timeout_seconds is positive, one build command. Returns the PID or -1 and copies the address in the network of the app, unless address is NULL. */
+static long launcher_start(const struct agent_config *cfg, const struct task *task, const char *command, long timeout_seconds, char *address, size_t address_len, char *error, size_t error_len) {
     char name[256];
     if (!launcher_app_name(cfg, task, name, sizeof(name))) {
         snprintf(error, error_len, "unexpected deployment directory");
@@ -976,6 +976,10 @@ static long launcher_start(const struct agent_config *cfg, const struct task *ta
         return -1;
     }
     long pid = task_json_long_default(response, "pid", 0);
+    if (address && !task_json_string(response, "address", address, address_len)) {
+        snprintf(error, error_len, "invalid response from forge-launcher");
+        pid = -1;
+    }
     json_value_free(response);
     return pid;
 }
@@ -1346,7 +1350,7 @@ static bool run_build_commands(const struct agent_config *cfg, const struct task
         post_event(cfg, task->id, task->request_id, "info", task->build_commands[i]);
         /* The limit covers the whole build. The launcher enforces it, even if the agent is gone. */
         long left = cfg->build_timeout_seconds - elapsed_millis(&start) / 1000;
-        if (launcher_start(cfg, task, task->build_commands[i], left > 0 ? left : 1, error, error_len) < 0) {
+        if (launcher_start(cfg, task, task->build_commands[i], left > 0 ? left : 1, NULL, 0, error, error_len) < 0) {
             return false;
         }
         enum work_state state = WORK_RUNNING;
@@ -1426,9 +1430,9 @@ static bool pause_millis(long ms) {
 }
 
 /* Asks the app for its health path. The timeout covers the whole answer up to the status line. */
-static bool health_check_once(int port, const char *path, long timeout_ms) {
+static bool health_check_once(const char *address, int port, const char *path, long timeout_ms) {
     long long deadline = now_millis() + timeout_ms;
-    int fd = connect_tcp("127.0.0.1", port, deadline);
+    int fd = connect_tcp(address, port, deadline);
     if (fd < 0) {
         return false;
     }
@@ -1453,7 +1457,8 @@ static bool health_check_once(int port, const char *path, long timeout_ms) {
 
 static int run_app_task(const struct agent_config *cfg, const struct task *task) {
     char error[320] = "health checks failed";
-    long pid = launcher_start(cfg, task, task->run_command, 0, error, sizeof(error));
+    char address[64] = "";
+    long pid = launcher_start(cfg, task, task->run_command, 0, address, sizeof(address), error, sizeof(error));
     for (int i = 0; pid > 0 && i < task->health_retries; i++) {
         if (!pause_millis(task->health_interval_ms)) {
             snprintf(error, sizeof(error), "the agent was stopped during the health checks");
@@ -1463,7 +1468,7 @@ static int run_app_task(const struct agent_config *cfg, const struct task *task)
             break;
         }
         /* Checked again after the probe: if the app died meanwhile, something else answered on its port. */
-        if (health_check_once(task->port, task->health_path, task->health_timeout_ms) && launcher_app_running(cfg, task, error, sizeof(error))) {
+        if (health_check_once(address, task->port, task->health_path, task->health_timeout_ms) && launcher_app_running(cfg, task, error, sizeof(error))) {
             complete_task(cfg, task->id, task->request_id, "succeeded", "health checks passed", pid, task->port);
             return 0;
         }

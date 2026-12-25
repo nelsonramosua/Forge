@@ -3,6 +3,7 @@
 import os
 import re
 import sys
+import threading
 import time
 
 import harness
@@ -24,6 +25,18 @@ def launcher_usage():
 def ticks():
     """Returns the times at which the logging app managed to write."""
     return sorted(float(value) for _, message in control.events for value in re.findall(r"T=(\d+\.\d+)", message))
+
+
+def longest(times):
+    """Returns the longest pause between two times."""
+    return max((later - earlier for earlier, later in zip(times, times[1:])), default=99)
+
+
+def watch_machine(seen):
+    """Notes the time all the while. A pause here means that the whole machine stood still."""
+    while True:
+        seen.append(time.time())
+        time.sleep(0.05)
 
 
 report = Report()
@@ -51,14 +64,16 @@ report.check("a build can nest directories deeply", deep.get("status") == "succe
 stopped = control.stop("beta", 3)
 report.check("the result can be removed", stopped.get("status") == "succeeded" and not os.path.exists(APPS + "/beta"), stopped.get("message", "timeout"))
 
+awake = []
+threading.Thread(target=watch_machine, args=(awake,), daemon=True).start()
 first = time.time()
 large = control.run("build", "beta", 4, timeout=90, build_commands=["python3 -c 'for i in range(%d): open(\"f%%d\" %% i, \"w\").close()'" % FILES], **BIG)
 report.check("a large tree is accepted", large.get("status") == "succeeded", large.get("message", "timeout"))
 control.stop("beta", 4)
 wait_until(lambda: ticks()[-1] > time.time() - 1)
 during = [tick for tick in ticks() if tick >= first]
-gap = max((later - earlier for earlier, later in zip(during, during[1:])), default=99)
-report.check("a logging app is not held up meanwhile", gap < 1.5, "longest pause %.1fs" % gap)
+gap, stall = longest(during), longest(awake)
+report.check("a logging app is not held up meanwhile", gap - stall < 1.5, "longest pause %.1fs, of the machine %.1fs" % (gap, stall))
 
 control.run("build", "beta", 5)
 control.run("run", "beta", 5, run_command=CTYPES % 'print("ADDED", l.syscall(248, b"user", b"probe", b"FAKE", 4, -3) > 0)' + "echo x > /dev/mqueue/probe; ls /dev/mqueue/probe; exec python3 app.py")

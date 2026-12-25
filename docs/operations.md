@@ -61,6 +61,17 @@ ExecStartPost=/usr/bin/aws s3 sync /var/backups/forge s3://YOUR_BUCKET/forge
 
 A copy is useless without `vault_forge_master_key`, which decrypts the app secrets in it. Keep that key in another place.
 
+## Upgrade
+
+Back up first. Then upgrade the control plane before the workers; a new control plane works with workers of the previous release:
+
+```sh
+ansible-playbook -i infra/ansible/inventory.ini infra/ansible/playbook.yml --limit control_plane
+ansible-playbook -i infra/ansible/inventory.ini infra/ansible/playbook.yml --limit forge-worker-1
+```
+
+Upgrading the control plane does not touch running apps. Upgrading a worker restarts its launcher, which stops its apps; the control plane builds and starts them again. This took 75 seconds for one small app in `tests/container/upgrade.py`, which upgrades from v2.0.0. With several workers, upgrade one at a time. There is no upgrade path from v1.0.0.
+
 ## Restore
 
 Deployments made after the backup are unknown to the restored database, and their numbers are used again. The workers therefore have to start empty.

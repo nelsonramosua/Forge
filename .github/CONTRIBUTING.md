@@ -68,8 +68,8 @@ scripts/check-local.sh     # build + test + vet + race + clippy
 scripts/check-iac.sh       # terraform fmt/validate + ansible syntax-check (requires optional tools)
 ```
 
-There are no C unit tests (yet).
-Correctness for the agent is covered by the container tests in `tests/container`; see `docs/testing.md`.
+`make test-agent` runs the unit tests of the JSON parser, and `make fuzz-agent` fuzzes it (needs clang).
+The rest of the agent is covered by the container tests in `tests/container`; see `docs/testing.md`.
 
 ---
 

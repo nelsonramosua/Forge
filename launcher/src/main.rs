@@ -1,4 +1,4 @@
-//! `forge-launcher` starts Forge apps and builds on behalf of the unprivileged agent. It is single-threaded, has no network access and fails closed: if any isolation step is unavailable, nothing is started. See `docs/adr/forge-launcher.md`.
+//! `forge-launcher` starts Forge apps and builds on behalf of the unprivileged agent. It is single-threaded, opens no network connection and fails closed: if any isolation step is unavailable, nothing is started. See `docs/adr/forge-launcher.md`.
 
 /// Logs one line. Unlike `eprintln!` it does not panic when stderr is gone, which would take every app down.
 macro_rules! log {
@@ -12,6 +12,7 @@ mod apps;
 mod cgroup;
 mod jobs;
 mod logs;
+mod network;
 mod protocol;
 mod sandbox;
 mod server;
@@ -74,6 +75,7 @@ fn run() -> Result<(), String> {
         .to_path_buf();
     let trees = tree::Trees::open(env_path("FORGE_AGENT_APP_ROOT", "/var/lib/forge-apps"))?;
     let cgroups = cgroup::Cgroups::init()?;
+    let networks = network::Networks::init()?;
 
     let mut mask = SigSet::empty();
     mask.add(Signal::SIGTERM);
@@ -82,7 +84,7 @@ fn run() -> Result<(), String> {
     let signals = SignalFd::with_flags(&mask, SfdFlags::SFD_CLOEXEC | SfdFlags::SFD_NONBLOCK).map_err(|e| format!("cannot watch signals: {e}"))?;
 
     let listener = server::bind_socket(&socket, agent.gid)?;
-    let mut apps = Apps::new(trees, cgroups, runtime_dir, (agent.uid, agent.gid));
+    let mut apps = Apps::new(trees, cgroups, networks, runtime_dir, (agent.uid, agent.gid));
     notify_ready();
     log!("ready");
 

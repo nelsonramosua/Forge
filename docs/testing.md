@@ -24,6 +24,13 @@ Test the admin console:
 python3 -m unittest discover tests/console
 ```
 
+Test the C parser of the agent. The fuzzer needs clang and runs each target for a minute; `FUZZ_SECONDS` changes that:
+
+```sh
+make test-agent
+make fuzz-agent
+```
+
 Run the local end-to-end harness:
 
 ```sh
@@ -41,6 +48,9 @@ tests/container/run.sh builds.py       # build limits, timeouts, output, agent c
 tests/container/run.sh state.py        # updates, cancels, killed agent and control plane, crashed app
 tests/container/run.sh backup.py       # backup job and restore
 tests/container/run.sh protocol.py     # heartbeats, lost reports, damaged responses, limits
+tests/container/run.sh two_workers.py  # two workers: spreading, a cut network, revoking one
+tests/container/run.sh network.py      # what apps and builds can reach, name lookups, ports
+tests/container/run.sh upgrade.py      # upgrade from the published v2.0.0, needs network access
 tests/container/run.sh trees.py        # hostile and large trees, state that must not pass between apps
 tests/container/run.sh fail_closed.py  # refused requests, and hosts without cgroups, namespaces or a recent kernel
 ```
