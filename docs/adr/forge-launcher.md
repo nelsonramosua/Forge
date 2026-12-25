@@ -20,7 +20,7 @@ Apps run as children of `forge-agent` with its UID, namespaces and environment. 
 - **Minimum kernel: 6.5** (first with `SO_PEERPIDFD`, which removes the PID-reuse race). Older kernels: the launcher exits with a clear error.
 
 ### UIDs and files
-- UID = 1,000,000,000 + deployment ID **[M]**. It is unique, never reused and needs no registry; IDs outside the range are refused.
+- UID = 1,000,000,000 + deployment ID **[M]**. It is unique, never reused and needs no registry; an app with [persistent data](app-data.md) uses the UID of its data instead; IDs outside the range are refused.
 - Layout under `/var/lib/forge-apps`, whose parents only root can write to (`/var/lib/forge-agent` belongs to the agent), with the same path during build and runtime so virtualenvs keep working:
 
 | Path | Owner during checkout | Owner afterwards |

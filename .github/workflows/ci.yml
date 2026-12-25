@@ -309,7 +309,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [e2e, isolation, lifecycle, fail_closed, trees, builds, protocol, state, backup, two_workers, upgrade, network]
+        suite: [e2e, isolation, lifecycle, fail_closed, trees, builds, protocol, state, backup, two_workers, upgrade, network, data]
     steps:
       - uses: actions/checkout@v6
 

@@ -315,6 +315,8 @@ health:
   timeout: 3s             # HTTP connect+read timeout
   retries: 3              # checks before marking failed
 
+data: true                # optional: a directory in $DATA_DIR that outlives deployments
+
 env:                      # secret keys to inject; values stored encrypted in vault
   - DATABASE_URL
   - SECRET_KEY
@@ -456,6 +458,7 @@ All admin endpoints require `Authorization: Bearer $FORGE_ADMIN_TOKEN`. Agent en
 | `FORGE_CONTROL_PLANE_URL` | — | `http://127.0.0.1:8080` | Agent: control plane URL |
 | `FORGE_AGENT_ID` | — | hostname | Agent: worker ID, as enrolled |
 | `FORGE_AGENT_APP_ROOT` | — | `/var/lib/forge-apps` | Control plane, agent and launcher: deployment trees; every parent must be writable only by root, and both worker units need a matching `ReadWritePaths` |
+| `FORGE_DATA_ROOT` | — | `/var/lib/forge-data` | Launcher: persistent data of the apps; every parent must be writable only by root |
 | `FORGE_LAUNCHER_SOCKET` | — | `/run/forge-launcher/launcher.sock` | Agent and launcher: Unix socket |
 | `FORGE_AGENT_USER` | — | `forge` | Launcher: the only user allowed to connect |
 | `FORGE_BUILD_TIMEOUT` | — | `1800` | Agent: max time for all build commands, in seconds |
@@ -496,7 +499,7 @@ curl -X PUT "https://$FORGE_BASE_DOMAIN/api/v1/apps/APP/secrets/KEY" \
   -d '{"value":"...","repo":"OWNER/REPO"}'
 ```
 
-To move a name to another repository, for example after a rename on GitHub, stop the app and send `DELETE /api/v1/apps/APP`. This also deletes its secrets.
+To move a name to another repository, for example after a rename on GitHub, stop the app and send `DELETE /api/v1/apps/APP`. This also deletes its secrets, and the next owner starts with empty [persistent data](docs/runtime-model.md#persistent-data).
 
 Every repository has its own webhook secret, shown in the admin console and by the API:
 

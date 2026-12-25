@@ -7,6 +7,7 @@ Every app and build now has a network of its own. To upgrade from v2.0.0, follow
 ### Added
 
 - `forge`, a command line for the admin API: deploy, follow logs, stop, roll back, and manage secrets and repositories.
+- `data: true` in `forge.yaml` gives an app a directory that outlives its deployments. The app then stays on one worker.
 
 ### Breaking changes
 
