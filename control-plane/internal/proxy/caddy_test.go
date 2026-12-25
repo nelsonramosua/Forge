@@ -26,7 +26,7 @@ func TestSyncWithRealCaddy(t *testing.T) {
 		t.Fatal(err)
 	}
 	caddy := func(args ...string) *exec.Cmd {
-		cmd := exec.Command(binary, append(args, "--config", file)...) // #nosec G204 -- the person who runs the test chooses the binary.
+		cmd := exec.CommandContext(context.Background(), binary, append(args, "--config", file)...) // #nosec G204 -- the person who runs the test chooses the binary.
 		cmd.Env = []string{"HOME=" + dir, "XDG_DATA_HOME=" + dir, "XDG_CONFIG_HOME=" + dir}
 		return cmd
 	}
@@ -39,7 +39,7 @@ func TestSyncWithRealCaddy(t *testing.T) {
 	app := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "app") }))
 	defer app.Close()
 	get := func(host string) string {
-		req, _ := http.NewRequest(http.MethodGet, site, nil)
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, site, nil)
 		req.Host = host
 		for range 50 {
 			if res, err := http.DefaultClient.Do(req); err == nil {

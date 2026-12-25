@@ -476,7 +476,7 @@ func TestRunFinishesOpenRequestsBeforeItReturns(t *testing.T) {
 	status := make(chan int, 1)
 	go func() {
 		for {
-			req, _ := http.NewRequest(http.MethodGet, "http://"+w.srv.cfg.Addr+"/api/v1/agents/worker-1/tasks", nil)
+			req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+w.srv.cfg.Addr+"/api/v1/agents/worker-1/tasks", nil)
 			req.Header.Set("Authorization", "Bearer agent-token")
 			res, err := http.DefaultClient.Do(req)
 			if err != nil {

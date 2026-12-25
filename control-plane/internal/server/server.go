@@ -947,7 +947,7 @@ func (s *Server) handleAgentTasks(w http.ResponseWriter, r *http.Request, agentI
 		if task != nil {
 			payload, err := s.claimedPayload(r.Context(), task)
 			if err != nil {
-				log.Printf("task %d cannot be delivered: %v", task.ID, err)
+				log.Printf("task %d cannot be delivered: %q", task.ID, err.Error()) // #nosec G706 -- %q escapes line breaks.
 				// Fail it now instead of letting its lease expire.
 				changed, err := s.store.FinishTask(r.Context(), task.ID, store.Outcome{Message: err.Error(), RequestID: fmt.Sprintf("task-%d", task.ID)})
 				if err != nil && !errors.Is(err, store.ErrTaskAlreadyCompleted) {

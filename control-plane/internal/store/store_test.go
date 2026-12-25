@@ -258,7 +258,7 @@ func TestMigrationsRunOnceAndRefuseNewerDatabases(t *testing.T) {
 			t.Fatal(err)
 		}
 		var version int
-		if err := st.db.QueryRow(`PRAGMA user_version;`).Scan(&version); err != nil || version != 7 {
+		if err := st.db.QueryRowContext(context.Background(), `PRAGMA user_version;`).Scan(&version); err != nil || version != 7 {
 			t.Fatalf("version %d, error %v", version, err)
 		}
 		_ = st.Close()
@@ -267,7 +267,7 @@ func TestMigrationsRunOnceAndRefuseNewerDatabases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.db.Exec(`PRAGMA user_version=99;`); err != nil {
+	if _, err := st.db.ExecContext(context.Background(), `PRAGMA user_version=99;`); err != nil {
 		t.Fatal(err)
 	}
 	_ = st.Close()
@@ -300,7 +300,7 @@ func TestLogsArePrunedByTheirOwnAge(t *testing.T) {
 	}
 	// The app was deployed long ago and one line is from then.
 	for _, query := range []string{`UPDATE deployments SET updated_at='2020-01-01T00:00:00Z';`, `UPDATE task_events SET created_at='2020-01-01T00:00:00Z' WHERE message='old';`} {
-		if _, err := st.db.Exec(query); err != nil {
+		if _, err := st.db.ExecContext(ctx, query); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -312,7 +312,7 @@ func TestLogsArePrunedByTheirOwnAge(t *testing.T) {
 		t.Fatalf("left %+v, error %v", events, err)
 	}
 	var metadata int
-	if err := st.db.QueryRow(`SELECT COUNT(*) FROM task_event_metadata;`).Scan(&metadata); err != nil || metadata != 1 {
+	if err := st.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM task_event_metadata;`).Scan(&metadata); err != nil || metadata != 1 {
 		t.Fatalf("%d metadata rows, error %v", metadata, err)
 	}
 }

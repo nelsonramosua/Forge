@@ -59,7 +59,7 @@ func loadAgents(path string) ([]Agent, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, fmt.Errorf("FORGE_AGENTS_FILE is required")
 	}
-	data, err := os.ReadFile(path) // #nosec G304 -- the operator chooses this path.
+	data, err := os.ReadFile(path) // #nosec G304 G703 -- the operator chooses this path.
 	if err != nil {
 		return nil, fmt.Errorf("FORGE_AGENTS_FILE: %w", err)
 	}

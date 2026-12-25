@@ -858,8 +858,13 @@ static json_value_t *launcher_call(const struct agent_config *cfg, const char *r
         return NULL;
     }
     char *buffer = malloc(LAUNCHER_MAX_MESSAGE + 1);
+    if (!buffer) {
+        snprintf(error, error_len, "out of memory");
+        close(fd);
+        return NULL;
+    }
     ssize_t received = -1;
-    if (buffer && send(fd, request, request_len, MSG_NOSIGNAL) == (ssize_t)request_len) {
+    if (send(fd, request, request_len, MSG_NOSIGNAL) == (ssize_t)request_len) {
         do {
             received = recv(fd, buffer, LAUNCHER_MAX_MESSAGE, 0);
         } while (received < 0 && errno == EINTR);
