@@ -117,6 +117,13 @@ print("without rules: %s" % direct())
 report.check("lost rules come back", wait_until(lambda: str(port(1)) in ports() and str(port(2)) in ports(), 15), "%.0f s" % (time.time() - flushed))
 report.check("with them the separation and the ports", direct().startswith("blocked") and all((http(port(number)) or {}).get("status") == "ok" for number in (1, 2)), direct())
 
+for what, command in (("rules", "nft flush chain inet forge through_worker"), ("ports", "nft flush map inet forge ports")):
+    sh(command, check=True)
+    report.check("lost %s alone come back too" % what, wait_until(lambda: "drop" in sh("nft list chain inet forge through_worker") and str(port(1)) in ports(), 15))
+time.sleep(11)
+restored = sh("journalctl -u forge-launcher -o cat --no-pager | grep -c 'have been restored'")
+report.check("nothing is restored without a reason", restored == "3", restored)
+
 report.check("the port of a running app is open", str(port(1)) in ports())
 control.stop("alpha", 1)
 report.check("stop closes the port", str(port(1)) not in ports() and str(port(2)) in ports())

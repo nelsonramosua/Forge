@@ -332,7 +332,7 @@ impl Apps {
         self.network_checked = Instant::now();
         match self.networks.restore(self.apps.values().map(|app| &app.network)) {
             Ok(false) => {}
-            Ok(true) => log!("the network rules were gone and have been restored; something else on this worker removed them"),
+            Ok(true) => log!("the network rules were incomplete and have been restored; something else on this worker changed them"),
             Err(error) => log!("cannot check the network rules: {error}"),
         }
     }

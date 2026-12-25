@@ -10,7 +10,7 @@
 
 ### Fixed
 
-- If something on a worker reloaded the firewall, apps could reach each other and visitors could not reach them until the launcher restarted. The rules now come back within seconds.
+- If something on a worker reloaded the firewall, apps could reach each other and visitors could not reach them until the launcher restarted. The rules now come back within seconds, also if only some of them were removed.
 
 ## v3.0.0
 

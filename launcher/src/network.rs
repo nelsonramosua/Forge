@@ -1,5 +1,6 @@
 //! A network of its own for every app: a pair of virtual interfaces, an address and one translated port. See `docs/adr/app-network.md`.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
 use std::net::Ipv4Addr;
@@ -57,12 +58,11 @@ table inet forge {
 }
 "#;
 
-/// Checked to find out whether the rules still exist: one leads visitors to the apps, the other separates them.
-const CHAINS: [&str; 2] = ["incoming", "through_worker"];
-
 /// Hands out the networks of the apps.
 pub struct Networks {
     last: u16,
+    /// The rules as `nft` lists them, without ports.
+    rules: String,
 }
 
 /// The network of one app or build command.
@@ -73,15 +73,15 @@ pub struct AppNetwork {
     open: bool,
 }
 
-/// Runs a tool with the given standard input and returns its error output if it fails.
-fn run(program: &str, arguments: &[&str], input: &str) -> Result<(), String> {
+/// Runs a tool with the given standard input and returns its output, or the reason why it failed.
+fn run(program: &str, arguments: &[&str], input: &str) -> Result<String, String> {
     let fail = |error: std::io::Error| format!("cannot run {program}: {error}");
     let mut child = Command::new(program)
         .args(arguments)
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(fail)?;
@@ -89,10 +89,26 @@ fn run(program: &str, arguments: &[&str], input: &str) -> Result<(), String> {
     let _ = child.stdin.take().map(|mut stdin| stdin.write_all(input.as_bytes()));
     let output = child.wait_with_output().map_err(fail)?;
     if output.status.success() {
-        return Ok(());
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }
     let reason = String::from_utf8_lossy(&output.stderr);
     Err(format!("{program}: {}", reason.lines().next().unwrap_or("failed without a reason")))
+}
+
+/// Reads the table and separates the open ports, each as "port : address", from the rules.
+fn table() -> Result<(String, BTreeSet<String>), String> {
+    run("nft", &["list", "table", "inet", "forge"], "").map(|listing| split_ports(&listing))
+}
+
+fn split_ports(listing: &str) -> (String, BTreeSet<String>) {
+    const START: &str = "elements = {";
+    if let Some((before, rest)) = listing.split_once(START) {
+        if let Some((ports, after)) = rest.split_once('}') {
+            let ports = ports.split(',').map(|port| port.trim().to_string()).collect();
+            return (format!("{}{}", before.trim_end(), after), ports);
+        }
+    }
+    (listing.into(), BTreeSet::new())
 }
 
 fn exists(link: &str) -> bool {
@@ -118,18 +134,23 @@ impl Networks {
         let setup = format!("address replace {GATEWAY}/32 dev {GATEWAY_LINK}\nlink set {GATEWAY_LINK} up\nroute replace unreachable {RANGE}\n");
         run("ip", &["-batch", "-"], &setup)?;
         run("nft", &["-f", "-"], RULES)?;
-        Ok(Self { last: FIRST - 1 })
+        Ok(Self {
+            last: FIRST - 1,
+            rules: table()?.0,
+        })
     }
 
-    /// Puts the rules back if something else on the worker removed them, for example by reloading its own firewall. Without them apps could reach each other. The rules and the open ports arrive in one transaction.
+    /// Puts the rules back if something else on the worker removed or changed them, for example by reloading its own firewall. Without them apps could reach each other. The rules and the open ports arrive in one transaction.
     pub fn restore<'a>(&self, apps: impl Iterator<Item = &'a AppNetwork>) -> Result<bool, String> {
-        if CHAINS.iter().all(|chain| run("nft", &["list", "chain", "inet", "forge", chain], "").is_ok()) {
+        let open: BTreeSet<String> = apps
+            .filter(|app| app.open)
+            .filter_map(|app| app.port.map(|port| format!("{port} : {}", app.address())))
+            .collect();
+        // Fails if the table is gone.
+        if table().is_ok_and(|(rules, ports)| rules == self.rules && ports == open) {
             return Ok(false);
         }
-        let ports: String = apps
-            .filter(|app| app.open)
-            .filter_map(|app| app.port.map(|port| format!("add element inet forge ports {{ {port} : {} }}\n", app.address())))
-            .collect();
+        let ports: String = open.iter().map(|port| format!("add element inet forge ports {{ {port} }}\n")).collect();
         run("nft", &["-f", "-"], &format!("{RULES}{ports}"))?;
         Ok(true)
     }
@@ -190,7 +211,7 @@ impl AppNetwork {
 /// Sets up the app's side. Runs in the new process, because the launcher may not enter its namespace without another capability.
 pub fn configure(address: Ipv4Addr) -> Result<(), String> {
     let setup = format!("link set lo up\naddress add {address}/32 dev eth0\nlink set eth0 up\nroute add {GATEWAY} dev eth0 scope link\nroute add default via {GATEWAY} dev eth0\n");
-    run("ip", &["-batch", "-"], &setup)
+    run("ip", &["-batch", "-"], &setup).map(drop)
 }
 
 /// Returns the content of a resolv.conf for apps, or None if they can use the one of the worker.
@@ -210,13 +231,26 @@ pub fn resolver(original: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolver, AppNetwork};
+    use super::{resolver, split_ports, AppNetwork};
 
     #[test]
     fn numbers_become_addresses() {
         for (number, address) in [(2, "198.18.0.2"), (256, "198.18.1.0"), (65534, "198.18.255.254")] {
             assert_eq!(AppNetwork { number, port: None, open: false }.address().to_string(), address);
         }
+    }
+
+    #[test]
+    fn separates_the_ports_from_the_rules() {
+        let empty = "table inet forge {\n\tmap ports {\n\t\ttype inet_service : ipv4_addr\n\t}\n\n\tchain incoming {\n\t}\n}\n";
+        let full = empty.replace(
+            "ipv4_addr\n",
+            "ipv4_addr\n\t\telements = { 20001 : 198.18.0.2, 20002 : 198.18.0.3,\n\t\t\t     20003 : 198.18.0.4 }\n",
+        );
+        assert_eq!(split_ports(empty), (empty.to_string(), Default::default()));
+        let (rules, ports) = split_ports(&full);
+        assert_eq!(rules, empty);
+        assert_eq!(ports.into_iter().collect::<Vec<_>>(), ["20001 : 198.18.0.2", "20002 : 198.18.0.3", "20003 : 198.18.0.4"]);
     }
 
     #[test]
