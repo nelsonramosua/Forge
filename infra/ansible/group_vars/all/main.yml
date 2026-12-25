@@ -2,7 +2,7 @@ ansible_python_interpreter: /usr/bin/python3
 
 forge_user: forge
 forge_source_dir: /opt/forge-src
-forge_go_version: "1.26.2"
+forge_go_version: "1.26.12"
 forge_go_root: /usr/local/go
 forge_rust_version: "1.94.0"
 forge_rust_root: /usr/local/rust

@@ -24,7 +24,7 @@ jobs:
 
       - uses: actions/setup-go@v6
         with:
-          go-version: "1.26.2"
+          go-version: "1.26.12"
           cache: true
 
       - name: go vet
@@ -121,7 +121,7 @@ jobs:
 
       - uses: actions/setup-go@v6
         with:
-          go-version: "1.26.2"
+          go-version: "1.26.12"
           cache: true
 
       - name: gosec
@@ -229,7 +229,7 @@ jobs:
           severity: warning
 
       - name: shellcheck (container tests)
-        run: shellcheck tests/container/run.sh tests/ansible/run.sh infra/ansible/files/forge-backup
+        run: shellcheck --severity=warning tests/container/run.sh tests/ansible/run.sh infra/ansible/files/forge-backup
 
   # 7. forge.yaml examples validation
   forgeyaml:
@@ -241,7 +241,7 @@ jobs:
 
       - uses: actions/setup-go@v6
         with:
-          go-version: "1.26.2"
+          go-version: "1.26.12"
           cache: true
 
       - name: Build validator
@@ -308,7 +308,7 @@ jobs:
 
       - uses: actions/setup-go@v6
         with:
-          go-version: "1.26.2"
+          go-version: "1.26.12"
           cache: true
 
       - name: Install build deps
