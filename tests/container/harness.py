@@ -51,6 +51,7 @@ class Handler(BaseHTTPRequestHandler):
                 "env": sorted(os.environ),
                 "agent token in environment": "blocked" if "FORGE_AGENT_TOKEN" not in os.environ else "allowed",
                 "read agent environ": attempt(lambda: read("/proc/%s/environ" % query["agent"])),
+                "read agent token file": attempt(lambda: read("/etc/forge/agent.env")),
                 "read other app's secret": attempt(lambda: read("/proc/%s/environ" % pid)),
                 "read other app's file": attempt(lambda: read(tree + "/app.py")),
                 "write other app's tree": attempt(lambda: write(tree + "/pwned")),
@@ -325,6 +326,7 @@ def install(settings="", source=STAGE):
             "FORGE_AGENT_TOKEN=FAKE-agent-token\nFORGE_AGENT_ID=test\n"
             "FORGE_AGENT_POLL_SECONDS=1\n" + settings
         )
+    os.chmod("/etc/forge/agent.env", 0o600)  # As Ansible does.
     os.makedirs("/etc/systemd/system/forge-agent.service.d", exist_ok=True)
     with open("/etc/systemd/system/forge-agent.service.d/test.conf", "w") as handle:
         handle.write("[Service]\nBindReadOnlyPaths=%s:/tmp/repos\n" % REPOS)
