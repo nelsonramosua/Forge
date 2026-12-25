@@ -70,7 +70,7 @@ failed = deploy("beta", 3, run_command="echo LAST-WORDS; exit 7")
 report.check("an app that exits fails at once", failed.get("message") == "app exited with status 7", failed.get("message", "timeout"))
 report.check("its last output is reported", any("LAST-WORDS" in message for _, message in control.events))
 squatted = deploy("beta", 3, run_command="sleep 0.5", port=21001)
-report.check("another app answering on the port does not count", squatted.get("message") == "app exited with status 0", squatted.get("message", "timeout"))
+report.check("an app cannot start on the port of another one", "cannot open port 21001" in squatted.get("message", ""), squatted.get("message", "timeout"))
 
 control.accept_events.clear()
 started = time.time()

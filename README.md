@@ -59,8 +59,8 @@ GitHub
 │  └───────────────┬────────────────────────────────┘   │
 │                  │ Unix socket                        │
 │  ┌───────────────▼────────────────────────────────┐   │
-│  │  forge-launcher  (Rust, root, no network)      │   │
-│  │  - one UID, cgroup and namespaces per app      │   │
+│  │  forge-launcher  (Rust, root)                  │   │
+│  │  - one UID, cgroup, network per app            │   │
 │  │  - owns deployment trees and app output        │   │
 │  └───────────────┬────────────────────────────────┘   │
 │                  │ clone3                             │
@@ -179,7 +179,7 @@ deployments row: status=pending
     │    in its own UID, cgroup and namespaces
     │  poll app logs from the launcher -> control plane
     │  health check loop:
-    │    GET http://127.0.0.1:{port}{health.path}
+    │    GET http://{app address}:{port}{health.path}
     │    retry × health.retries with health.interval sleep
     │
     ▼ POST /api/v1/tasks/{id}/complete  status=succeeded  port=XXXXX
@@ -234,13 +234,13 @@ A single-process, poll-driven worker. Key design points:
 - **Task execution**: git is the only program the agent starts. It gets an explicit environment, never the agent's own, inherits no descriptors and only runs before the first build command. `forge-launcher` runs build commands and apps.
 - **Control plane connection**: a thread sends a heartbeat every 5 seconds with the task in progress, which renews its lease. The result of a task is sent until the control plane accepts it. Requests use HTTP/1.0 with a total deadline, and a response only counts if its length is right. Task contents never go to the log.
 - **Timeouts**: `FORGE_BUILD_TIMEOUT` limits a whole build and is enforced by the launcher, which kills the cgroup. `FORGE_GIT_TIMEOUT` limits each git command, including its helpers.
-- **Health checks**: plain TCP connect + raw HTTP/1.1 GET to `127.0.0.1:{port}{path}`, counted only while the launcher reports the app itself as running.
+- **Health checks**: plain TCP connect + raw HTTP/1.1 GET to `{app address}:{port}{path}`, counted only while the launcher reports the app itself as running.
 - **Logs**: `app_log_thread` polls the launcher, which buffers 64 KiB per deployment. Apps never wait: the oldest output is dropped. Builds do wait, so their output is complete.
 - **Metrics**: Unix socket HTTP server (`SOCK_STREAM`, `AF_UNIX`) serves Prometheus text format; `chmod 0660` on socket path.
 
 ### Launcher (`launcher/`, Rust)
 
-The only privileged component on a worker. It accepts one bounded JSON request per connection on a Unix socket, only from the agent, and never a path. Each app, and each command of its build, runs as UID `1000000000 + deployment ID` in its own PID, mount, IPC and UTS namespaces and its own cgroup (`memory.max`, no swap, `cpu.max`, `pids.max`), without capabilities, and sees no other deployment's files. If any step is unavailable the deploy fails; there is no unisolated mode. Apps stop when the launcher stops and survive an agent restart. Requires cgroup v2, systemd and Linux 6.5 or newer. Design and limits: [`docs/adr/forge-launcher.md`](docs/adr/forge-launcher.md).
+The only privileged component on a worker. It accepts one bounded JSON request per connection on a Unix socket, only from the agent, and never a path. Each app, and each command of its build, runs as UID `1000000000 + deployment ID` in its own PID, mount, IPC, UTS and network namespaces and its own cgroup (`memory.max`, no swap, `cpu.max`, `pids.max`), without capabilities, and sees no other deployment's files. If any step is unavailable the deploy fails; there is no unisolated mode. Apps stop when the launcher stops and survive an agent restart. An app is reachable only on its `PORT` and reaches neither other apps on the worker nor the worker itself. Requires cgroup v2, systemd, nftables, IPv4 forwarding and Linux 6.5 or newer. Design and limits: [`docs/adr/forge-launcher.md`](docs/adr/forge-launcher.md) and [`docs/adr/app-network.md`](docs/adr/app-network.md).
 
 ### Reverse proxy (Caddy)
 
@@ -454,7 +454,7 @@ The registry in `FORGE_AGENTS_FILE` decides which workers exist. Each entry has 
 |---|---|
 | `id` | Worker ID; must equal the agent's `FORGE_AGENT_ID` |
 | `token_sha256` | SHA-256 of the worker's token, in hex; every worker needs its own long random token |
-| `address` | Literal IP that Caddy uses to reach the apps; names, loopback and link-local addresses are rejected |
+| `address` | Literal IPv4 address that Caddy uses to reach the apps; names, loopback and link-local addresses are rejected |
 | `cpu`, `memory_bytes` | Most the worker may offer; it can report less |
 | `admin_app` | Whether the worker may run the admin console, which holds the admin token |
 

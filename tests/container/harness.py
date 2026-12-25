@@ -15,7 +15,7 @@ METADATA = "169.254.169.254"
 COMMITS = {}
 
 APP_SOURCE = r'''
-import json, os, sys, time, urllib.request
+import json, os, socket, sys, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -60,6 +60,12 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/hog":
             block = [bytearray(1 << 20) for _ in range(512)]
             body = {"blocks": len(block)}
+        elif url.path == "/connect":
+            body = {"result": attempt(lambda: socket.create_connection((query["host"], int(query["port"])), 2).close())}
+        elif url.path == "/abstract":
+            body = {"result": attempt(lambda: socket.socket(socket.AF_UNIX).connect("\0" + query["name"]))}
+        elif url.path == "/resolve":
+            body = {"address": socket.gethostbyname(query["name"])}
         elif url.path == "/slow":
             time.sleep(3)
         elif url.path == "/burn":
@@ -84,6 +90,9 @@ def sh(command, check=False):
     if check and result.returncode:
         raise RuntimeError("%s: %s" % (command, result.stderr.strip()))
     return result.stdout.strip()
+
+
+ADDRESS = sh("hostname -I").split()[0]
 
 
 class Report:
@@ -229,7 +238,7 @@ class ControlPlane:
         return "\n".join(message for event_task, message in self.events if event_task == task_id)
 
 
-def http(port, path="/health", timeout=8, host="127.0.0.1"):
+def http(port, path="/health", timeout=8, host=ADDRESS):
     """Fetches a path from an app; returns the decoded JSON or None when it is unreachable."""
     try:
         with urllib.request.urlopen("http://%s:%d%s" % (host, port, path), timeout=timeout) as response:

@@ -12,13 +12,12 @@ import urllib.error
 import urllib.request
 
 import harness
-from harness import http, sh, wait_until
+from harness import ADDRESS, http, sh, wait_until
 
 CONTROL = "http://127.0.0.1:8080"
 ADMIN, WEBHOOK, AGENT, ROGUE = (secrets.token_hex(32) for _ in range(4))
 # Longer than what Go sends without chunks, with characters that JSON escapes.
 SECRET = "FAKE-" + secrets.token_hex(16) + "<&>\"\\\n" * 1500
-ADDRESS = sh("hostname -I").split()[0]
 MANIFEST = """name: smokeapp
 runtime: python3
 build:

@@ -30,7 +30,7 @@ The systemd units deny access to common instance metadata addresses, so neither 
 
 ## App isolation
 
-`forge-launcher` starts every app and every build command with its own UID, cgroup and PID, mount, IPC and UTS namespaces. What that means for an app:
+`forge-launcher` starts every app and every build command with its own UID, cgroup and PID, mount, IPC, UTS and network namespaces. What that means for an app:
 
 - It can write to its checkout, `$HOME`, `/tmp` and `/dev/shm`. `/tmp` starts empty; everything else is read-only.
 - Its environment holds `PATH`, `LANG`, `HOME`, `PORT` and the variables listed under `env`, nothing else.
@@ -38,9 +38,10 @@ The systemd units deny access to common instance metadata addresses, so neither 
 - `HOME` and the checkout keep the same path during build and runtime, so virtualenvs keep working. A retry starts from an empty tree, and `stop` deletes it: keep persistent data elsewhere.
 - Builds get the same limits as the app, except for 2048 processes and threads. A compiler often needs more memory than the program: `go build` was killed at 128M and worked at 512M for `examples/signal-hub`. All commands of a build share 30 minutes by default.
 - `/tmp` of a build is kept on disk until the deployment is stopped and is shared by its commands. `/tmp` of an app counts towards its memory limit.
-- Apps still share the network: they can reach each other's ports on the worker.
+- It has a network of its own. Listen on `0.0.0.0:$PORT`: an app that listens only on `127.0.0.1` fails its health check. No other port can be reached from outside.
+- It can open connections to the internet and the private network over IPv4, but not to other apps on the worker or to the worker itself. Call another app through its public address.
 
-If isolation is unavailable the deployment fails; it never runs unprotected. The reasons are in [the ADR](adr/forge-launcher.md).
+If isolation is unavailable the deployment fails; it never runs unprotected. The reasons are in the ADRs on [the launcher](adr/forge-launcher.md) and [the network](adr/app-network.md).
 
 The control plane also serves a public landing page and `/api/v1/status`, stores encrypted repo credentials at repo or owner/org scope, and reserves the `admin` subdomain for the bundled Forge admin console when `FORGE_ADMIN_APP_REPO` is configured. Credential lookup tries `owner/repo` first, then `owner`, then unauthenticated clone for public repositories.
 
@@ -66,4 +67,4 @@ For real multi-language use, Forge should probably move toward one of these mode
 2. Buildpacks: detect app language and build an isolated app directory with a standardized launch command.
 3. Containers: build or pull OCI images, so that each app brings its own system packages.
 
-Containers are the clean long-term answer, because apps still share the system packages and the network of the worker. Until then, use per-app environments such as Python virtualenvs, Node `node_modules`, Go module build outputs, or Java build artifacts inside the deployment workdir.
+Containers are the clean long-term answer, because apps still share the system packages of the worker. Until then, use per-app environments such as Python virtualenvs, Node `node_modules`, Go module build outputs, or Java build artifacts inside the deployment workdir.

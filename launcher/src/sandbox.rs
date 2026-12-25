@@ -7,10 +7,13 @@ use nix::sys::wait::{waitpid, WaitStatus};
 use nix::unistd::{chdir, execve, fork, pipe2, setgroups, setresgid, setresuid, setsid, ForkResult, Gid, Pid, Uid};
 use std::ffi::CString;
 use std::fs::{self, DirBuilder, File};
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::Ipv4Addr;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use crate::network::{configure, resolver};
 
 /// Written when every setup step has succeeded. A setup that ends without it has failed, whatever the reason.
 const READY: &str = "ready";
@@ -25,6 +28,8 @@ pub struct Launch {
     pub runtime_dir: PathBuf,
     /// Directory to use as /tmp. Without one, /tmp is empty and counts towards the memory limit.
     pub tmp: Option<PathBuf>,
+    /// Address in the network of the app.
+    pub address: Ipv4Addr,
     pub uid: u32,
     pub command: String,
     pub env: Vec<(String, String)>,
@@ -48,8 +53,8 @@ fn cstring(value: impl Into<Vec<u8>>) -> Result<CString, String> {
     CString::new(value).map_err(|_| "value contains a NUL byte".to_string())
 }
 
-/// Starts the app and waits until its shell was executed or a setup step failed.
-pub fn spawn(launch: &Launch, cgroup: &File) -> Result<Child, String> {
+/// Starts the app, lets `connect` set up its network and waits until its shell was executed or a setup step failed.
+pub fn spawn(launch: &Launch, cgroup: &File, connect: impl FnOnce(Pid) -> Result<(), String>) -> Result<Child, String> {
     let prepared = Prepared {
         argv: vec![cstring("sh")?, cstring("-lc")?, cstring(launch.command.as_str())?],
         envp: launch.env.iter().map(|(k, v)| cstring(format!("{k}={v}"))).collect::<Result<_, _>>()?,
@@ -57,17 +62,23 @@ pub fn spawn(launch: &Launch, cgroup: &File) -> Result<Child, String> {
     };
     let (output_read, output_write) = pipe2(OFlag::O_CLOEXEC).map_err(|e| format!("cannot create output pipe: {e}"))?;
     let (error_read, error_write) = pipe2(OFlag::O_CLOEXEC).map_err(|e| format!("cannot create status pipe: {e}"))?;
+    let (connected_read, connected_write) = pipe2(OFlag::O_CLOEXEC).map_err(|e| format!("cannot create network pipe: {e}"))?;
 
     let mut pidfd: RawFd = -1;
     // SAFETY: clone_args is a plain C struct for which all-zero is a valid value.
     let mut args: libc::clone_args = unsafe { std::mem::zeroed() };
-    args.flags = (libc::CLONE_PIDFD | libc::CLONE_NEWPID | libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS) as u64 | libc::CLONE_INTO_CGROUP;
+    args.flags = (libc::CLONE_PIDFD | libc::CLONE_NEWPID | libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS | libc::CLONE_NEWNET) as u64 | libc::CLONE_INTO_CGROUP;
     args.pidfd = &mut pidfd as *mut RawFd as u64;
     args.exit_signal = libc::SIGCHLD as u64;
     args.cgroup = cgroup.as_raw_fd() as u64;
     // SAFETY: without CLONE_VM or a new stack this behaves like fork. The launcher is single-threaded, so the child may use any function, and `args` and `pidfd` outlive the call.
     let pid = unsafe { libc::syscall(libc::SYS_clone3, &mut args, std::mem::size_of::<libc::clone_args>()) };
     if pid == 0 {
+        drop(connected_write);
+        // Nothing runs before the network is ready. The pipe closes without a byte if that failed or the launcher is gone.
+        if !matches!(File::from(connected_read).read(&mut [0u8; 1]), Ok(1)) {
+            exit(127);
+        }
         child(launch, &prepared, output_write.as_raw_fd(), error_write.as_raw_fd());
     }
     if pid < 0 {
@@ -78,6 +89,12 @@ pub fn spawn(launch: &Launch, cgroup: &File) -> Result<Child, String> {
     let pid = Pid::from_raw(pid as i32);
     drop(output_write);
     drop(error_write);
+    drop(connected_read);
+    if let Err(error) = connect(pid).and_then(|()| File::from(connected_write).write_all(&[1]).map_err(|e| format!("cannot continue: {e}"))) {
+        let _ = nix::sys::signal::kill(pid, Signal::SIGKILL);
+        let _ = waitpid(pid, None);
+        return Err(format!("cannot connect the app: {error}"));
+    }
 
     let mut message = String::new();
     let read = File::from(error_read).take(1024).read_to_string(&mut message);
@@ -118,7 +135,7 @@ fn child(launch: &Launch, prepared: &Prepared, output: RawFd, error: RawFd) -> !
     if let Err(message) = redirect(output, error) {
         report(error, &message);
     }
-    if let Err(message) = filesystem(launch).and_then(|()| drop_privileges(launch.uid)) {
+    if let Err(message) = configure(launch.address).and_then(|()| filesystem(launch)).and_then(|()| drop_privileges(launch.uid)) {
         report(3, &message);
     }
     send(3, READY);
@@ -208,10 +225,32 @@ fn filesystem(launch: &Launch) -> Result<(), String> {
     if fs::exists("/dev/mqueue").unwrap_or(false) {
         mount(Some("mqueue"), "/dev/mqueue", Some("mqueue"), flags | MsFlags::MS_NOEXEC, NONE).map_err(|e| format!("cannot mount message queues: {e}"))?;
     }
+    name_server()?;
     if fs::exists(&launch.runtime_dir).unwrap_or(false) {
         mount_tmpfs(launch.runtime_dir.to_str().ok_or("runtime directory is not valid UTF-8")?, "mode=0000,size=4k")?;
     }
     mount(Some("proc"), "/proc", Some("proc"), flags | MsFlags::MS_NOEXEC, NONE).map_err(|e| format!("cannot mount /proc: {e}"))
+}
+
+/// Replaces a resolv.conf that points to the loopback address of the worker, which the app cannot reach.
+fn name_server() -> Result<(), String> {
+    const FILE: &str = "/etc/resolv.conf";
+    let Some(content) = fs::read_to_string(FILE).ok().as_deref().and_then(resolver) else {
+        return Ok(());
+    };
+    let fail = |e: &dyn std::fmt::Display| format!("cannot replace {FILE}: {e}");
+    let file = fs::canonicalize(FILE).map_err(|e| fail(&e))?;
+    let directory = file.parent().unwrap_or(Path::new("/"));
+    if directory == Path::new("/etc") {
+        // Written to the private /dev/shm first, because a mount needs a source.
+        let source = "/dev/shm/.resolv.conf";
+        fs::write(source, content).map_err(|e| fail(&e))?;
+        mount(Some(source), &file, None::<&str>, MsFlags::MS_BIND, None::<&str>).map_err(|e| fail(&e))?;
+        return fs::remove_file(source).map_err(|e| fail(&e));
+    }
+    // systemd-resolved replaces its file, which would undo a mount on the file itself. This also hides its socket.
+    mount_tmpfs(directory.to_str().ok_or("the path of resolv.conf is not valid UTF-8")?, "mode=0755,size=64k")?;
+    fs::write(&file, content).map_err(|e| fail(&e))
 }
 
 fn prctl(option: libc::c_int, argument: libc::c_ulong) -> libc::c_int {
