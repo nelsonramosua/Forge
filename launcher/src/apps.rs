@@ -8,6 +8,7 @@ use crate::protocol::{Request, Target, Work};
 use crate::sandbox::{base_env, spawn, Launch};
 use crate::server::respond;
 use crate::tree::Trees;
+use crate::volume::Volumes;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{read, Gid, Pid, Uid};
 use serde_json::{json, Value};
@@ -43,6 +44,7 @@ struct App {
 /// All apps started by this launcher, keyed by deployment.
 pub struct Apps {
     trees: Trees,
+    volumes: Volumes,
     cgroups: Cgroups,
     networks: Networks,
     runtime_dir: PathBuf,
@@ -105,9 +107,10 @@ impl App {
 }
 
 impl Apps {
-    pub fn new(trees: Trees, cgroups: Cgroups, networks: Networks, runtime_dir: PathBuf, agent: (Uid, Gid)) -> Self {
+    pub fn new(trees: Trees, volumes: Volumes, cgroups: Cgroups, networks: Networks, runtime_dir: PathBuf, agent: (Uid, Gid)) -> Self {
         Self {
             trees,
+            volumes,
             cgroups,
             networks,
             runtime_dir,
@@ -139,10 +142,10 @@ impl Apps {
                 }
                 Err(error) => Err(error),
             },
-            Request::Handoff { target, commit } => match self.idle(&target) {
+            Request::Handoff { target, volume, commit } => match self.idle(&target) {
                 Ok(()) => {
                     let trees = self.trees.clone();
-                    return self.start(target.deployment, client, json!({}), move || trees.handoff(&target, &commit));
+                    return self.start(target.deployment, client, json!({}), move || trees.handoff(&target, target.uid(volume.as_ref()), &commit));
                 }
                 Err(error) => Err(error),
             },
@@ -190,6 +193,16 @@ impl Apps {
         let mut env = base_env(home.to_str().ok_or("app root is not valid UTF-8")?);
         env.retain(|(key, _)| !extra_env.contains_key(key));
         env.extend(extra_env);
+        // A build gets the UID but not the data: a version that is never started must not change it.
+        let data = match work.volume.as_ref().filter(|_| deadline.is_none()) {
+            Some(volume) => {
+                env.retain(|(key, _)| key != "DATA_DIR");
+                env.push(("DATA_DIR".into(), self.volumes.root().to_str().ok_or("data root is not valid UTF-8")?.into()));
+                Some(self.volumes.attach(&target, volume)?)
+            }
+            None => None,
+        };
+        let uid = target.uid(work.volume.as_ref());
         let mut network = self.networks.reserve(port)?;
         let address = network.address();
         let launch = Launch {
@@ -197,8 +210,10 @@ impl Apps {
             apps_root: self.trees.root().to_path_buf(),
             tmp: deadline.map(|_| tree.join("tmp")),
             tree,
+            data_root: self.volumes.root().to_path_buf(),
+            data,
             runtime_dir: self.runtime_dir.clone(),
-            uid: target.uid(),
+            uid,
             command: work.command,
             env,
         };
@@ -218,7 +233,7 @@ impl Apps {
         };
         let pid = child.pid.as_raw();
         let what = if deadline.is_some() { "building" } else { "started" };
-        log!("{what} {}/{} as uid {} (pid {pid})", target.app, target.deployment, target.uid());
+        log!("{what} {}/{} as uid {} (pid {pid})", target.app, target.deployment, uid);
         let app = App {
             task_id: work.task_id,
             request_id: work.request_id,
