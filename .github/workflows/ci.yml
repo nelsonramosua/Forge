@@ -20,9 +20,9 @@ jobs:
     name: Go (vet - lint - test)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.26.12"
           cache: true
@@ -63,7 +63,7 @@ jobs:
     name: C (compile - cppcheck)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install cppcheck
         run: |
@@ -104,7 +104,7 @@ jobs:
       run:
         working-directory: launcher
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: cargo fmt
         run: cargo fmt --check
@@ -123,15 +123,15 @@ jobs:
       contents: read
       security-events: write          # for SARIF upload
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.26.12"
           cache: true
 
       - name: gosec
-        uses: securego/gosec@v2.26.1
+        uses: securego/gosec@v2.31.0
         with:
           args: -fmt sarif -out gosec.sarif -exclude-generated ./...
 
@@ -174,7 +174,7 @@ jobs:
     name: IaC (terraform fmt/validate - ansible lint)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - uses: hashicorp/setup-terraform@v4
         with:
@@ -216,7 +216,7 @@ jobs:
     name: Admin console (unittest)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Test the admin console
         run: python3 -m unittest discover tests/console
@@ -226,7 +226,7 @@ jobs:
     name: Shell (shellcheck)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: shellcheck
         uses: ludeeus/action-shellcheck@2.0.0
@@ -243,9 +243,9 @@ jobs:
     runs-on: ubuntu-latest
     needs: go
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.26.12"
           cache: true
@@ -311,9 +311,9 @@ jobs:
       matrix:
         suite: [e2e, isolation, lifecycle, fail_closed, trees, builds, protocol, state, backup, two_workers, upgrade, network, data, data_backup, resilience]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.26.12"
           cache: true
@@ -334,9 +334,9 @@ jobs:
     needs: [go, c, rust]
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version: "1.26.12"
           cache: true
@@ -366,7 +366,7 @@ jobs:
     needs: [iac, e2e]
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Install Ansible
         run: pip install --quiet ansible==10.6.0
